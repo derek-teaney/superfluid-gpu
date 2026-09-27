@@ -36,10 +36,12 @@ data = {
     "seed": 122335456,
     "outputfiletag": "grun",
     "saveFrequency": 3,
-    # Options are [ "default", "randomspins-gaussiancharges", "loadfile",
-    # "gaussians", "spinwaves" ]. "default" draws random phi on the sphere
-    # with zero charges. "randomspins-gaussiancharges" adds gaussian charges
-    # of zero total (SuperQuench's "randomspins"; for regression runs).
+    # Options are [ "default", "default-host", "randomspins-gaussiancharges",
+    # "loadfile", "gaussians", "spinwaves" ]. "default" draws random phi on
+    # the sphere with zero charges, on the device for GPU runs;
+    # "default-host" is the same, always on the host (reproducible).
+    # "randomspins-gaussiancharges" adds gaussian charges of zero total
+    # (SuperQuench's "randomspins"; for regression runs).
     "initialization": "default",
     # For running multi-events
     "eventmode": False,
