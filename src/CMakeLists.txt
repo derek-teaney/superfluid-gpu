@@ -33,6 +33,8 @@ target_link_libraries(modelg PUBLIC
 # Build SuperPions and link it to the core library
 add_executable(SuperPions.exe SuperPions.cxx)
 target_link_libraries(SuperPions.exe PRIVATE modelg)
+# SuperPions.cxx includes the generated gitversion.h
+add_dependencies(SuperPions.exe gitversion)
 
 if(SFGPU_KOKKOS)
     target_link_libraries(modelg PUBLIC Kokkos::kokkos)

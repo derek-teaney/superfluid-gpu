@@ -97,6 +97,40 @@ def find_program(program_name="SuperPions.exe"):
     return abspath
 
 
+def check_executable(prgm, dry_run):
+    """Refuse to run a missing or stale executable.
+
+    The executable is stale if any source file is newer than it: under src/
+    or cmake/, or the top-level CMakeLists.txt, of the source tree holding
+    the build directory (<source>/<build dir>/src/SuperPions.exe). A stale
+    executable once ran production jobs with an old initialization. With
+    dry_run only warn; otherwise exit.
+    """
+    problem = None
+    if not os.path.exists(prgm):
+        problem = "the executable {} does not exist".format(prgm)
+    else:
+        builddir = os.path.dirname(os.path.dirname(prgm))
+        root = os.path.dirname(builddir)
+        sources = [os.path.join(root, "CMakeLists.txt")]
+        for sub in ["src", "cmake"]:
+            for dirpath, _, filenames in os.walk(os.path.join(root, sub)):
+                sources += [os.path.join(dirpath, f) for f in filenames]
+        sources = [f for f in sources if os.path.isfile(f)]
+        newest = max(sources, key=os.path.getmtime)
+        if os.path.getmtime(newest) > os.path.getmtime(prgm):
+            problem = ("the executable {} is older than the source {}; "
+                       "rebuild it with: make -C {}".format(
+                           prgm, newest, builddir))
+    if problem is None:
+        return
+    if dry_run:
+        print("WARNING: {}".format(problem))
+    else:
+        print("ERROR: {}. Nothing submitted.".format(problem))
+        sys.exit(1)
+
+
 #########################################################################
 # Runs on perlmutter
 #########################################################################
@@ -134,6 +168,7 @@ def prlmrun(
             print("Unable to find the executable {}".format(prgm))
     else:
         prgm = find_program()
+    check_executable(prgm, dry_run)
 
     # Create a run directory "name"  if does not exist, and cd to it
     dstack.pushd(data["outputfiletag"], mkdir=True)
@@ -265,6 +300,7 @@ def run(
 ):
 
     prgm = find_program(program_name)
+    check_executable(prgm, dry_run)
     tag = data["outputfiletag"]
 
     # Go to the directory

@@ -56,16 +56,15 @@ if(SFGPU_KOKKOS)
     message(STATUS "Kokkos ${Kokkos_VERSION} devices: ${Kokkos_DEVICES}")
 endif()
 
-# Generate gitversion.h into the build directory
-execute_process(
-    COMMAND git rev-parse HEAD
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    OUTPUT_VARIABLE GIT_HASH
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-)
+# Generate gitversion.h into the build directory at every build, not only
+# when cmake runs, so the version is never stale (see cmake/gitversion.cmake)
 set(GIT_VERSION_FILE "${CMAKE_CURRENT_BINARY_DIR}/gitversion.h")
-file(WRITE ${GIT_VERSION_FILE}
-    "#ifndef GITVERSION_H\n#define GITVERSION_H\nconst char *gitversion = \"${GIT_HASH}\";\n#endif\n"
+add_custom_target(gitversion ALL
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+            -DOUTPUT=${GIT_VERSION_FILE}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/gitversion.cmake
+    BYPRODUCTS ${GIT_VERSION_FILE}
+    COMMENT "Checking the git version"
 )
 
 # Ensure our targets can find the generated gitversion.h

@@ -198,6 +198,12 @@ srun --jobid=<id> -n 4 --gpus-per-node=4 --gpu-bind=none \
 - `MPICH_GPU_SUPPORT_ENABLED=1` is set by `setupprlm-gpu.sh`.
 - Production runs: `grunner.prlmrun(gpu=True, ...)` writes and submits a job
   script with these settings (`nnodes` counts GPU nodes, 4 ranks each).
+  It refuses to submit if `SuperPions.exe` is missing or older than any file
+  in `src/`, `cmake/` or `CMakeLists.txt` (`check_executable`; a dry run only
+  warns), so rebuild with `make -C build-gpu` after changing the source.
+- The `Current version:` line of every run is regenerated at each build,
+  with `-dirty` when tracked files have uncommitted changes
+  (`cmake/gitversion.cmake`). Commit, then build, before production runs.
 - `tests/kokkos_smoke.exe` checks the whole toolchain: a DMDA on Kokkos
   vectors, a device kernel, and a periodic ghost exchange. It prints PASS
   and `vec=mpikokkos exec=Cuda`. It passed on 1 GPU and on 4 GPUs
