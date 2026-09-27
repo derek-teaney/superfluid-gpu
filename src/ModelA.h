@@ -10,6 +10,7 @@
 #include <petscviewerhdf5.h>
 #endif
 #include "nlohmann/json.hpp"
+#include "RandomSpins.h"
 #include <memory>
 
 // This header file defines the structure and behavior of a simulation model
@@ -290,6 +291,13 @@ public:
   // Rank of this processor
   int rank;
 
+#ifdef SFGPU_KOKKOS
+  // Device random numbers for initialize_random_spins_kokkos(), made on first
+  // use. A member (not a global like ModelARndm) so that it is destroyed with
+  // the model, before PetscFinalize() finalizes Kokkos.
+  std::shared_ptr<KokkosRandomSpins> kokkos_rng;
+#endif
+
   // Construct the grid and initialize the fields according to  the
   // configuration parameters in the input ModelAData structure
   ModelA(const ModelAData &in) : data(in) {
@@ -506,9 +514,11 @@ public:
   }
 
   // Routine that initializes the fields randomly under the constraint phi^2 =
-  // R, i.e. uniformly distributed spins on a 4d sphere. Only phi is set; the
-  // charges (A and V) are not modified, so call initialize_gaussian_charges()
-  // or zero_charges() afterwards to set them.
+  // R, i.e. uniformly distributed spins on a 4d sphere, and sets the charges
+  // (A and V) to zero. The zeroing draws no random numbers, so the spins are
+  // the same as before it was added; call initialize_gaussian_charges()
+  // afterwards for gaussian charges instead. This is the host version; the
+  // GPU build also has initialize_random_spins_kokkos().
   //
   // Use hyperspherical coordinates:
   // s_0 = R * sin(phi) * sin(theta1) * sin(theta2)
@@ -569,13 +579,17 @@ public:
               accepted = true;
           }
 
-          // only initialize the field components
           u[k][j][i][0] =
               R * std::sin(phi) * std::sin(theta1) * std::sin(theta2);
           u[k][j][i][1] =
               R * std::cos(phi) * std::sin(theta1) * std::sin(theta2);
           u[k][j][i][2] = R * std::cos(theta1) * std::sin(theta2);
           u[k][j][i][3] = R * std::cos(theta2);
+
+          // zero charges
+          for (PetscInt L = ModelAData::OffsetA; L < ModelAData::Ndof; L++) {
+            u[k][j][i][L] = 0.;
+          }
         }
       }
     }
@@ -585,5 +599,21 @@ public:
     return (0);
   }
 
+#ifdef SFGPU_KOKKOS
+  // Device version of initialize_random_spins() for Kokkos vectors: spins
+  // uniform on the sphere phi^2 = R^2 (four normalized gaussians) and zero
+  // charges, drawn from a Kokkos pool seeded with this rank's
+  // ModelARndm->device_seed(). Same distribution as the host version, but
+  // different random numbers; see RandomSpins.h.
+  PetscErrorCode initialize_random_spins_kokkos() {
+    PetscFunctionBeginUser;
+    if (!kokkos_rng) {
+      kokkos_rng = make_kokkos_random_spins(ModelARndm->device_seed());
+    }
+    PetscReal R = sqrt(data.acoefficients.f2(data.atime.t()));
+    PetscCall(kokkos_random_spins(*kokkos_rng, domain, solution, R));
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+#endif
 };
 #endif

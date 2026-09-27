@@ -88,14 +88,38 @@ to SuperfluidGPU — same seed + same RNG (both codebases use
 `xoroshiro128plus`) → same trajectory (up to MPI reduction order).
 
 **Initialization names differ from SuperQuench (2026-09-24).** In
-SuperfluidGPU, `"default"` is random spins with zero charges
-(`zero_charges()`), and `"randomspins"` was renamed
+SuperfluidGPU, `"default"` is random spins with zero charges, and `"randomspins"` was renamed
 `"randomspins-gaussiancharges"` (random spins plus gaussian charges with zero
 total, `initialize_gaussian_charges()`). SuperQuench's `"randomspins"` equals
 SuperfluidGPU's `"randomspins-gaussiancharges"`, so to reproduce a SuperQuench
 run, change that key in its `.json`. A `.json` that still says
 `"randomspins"` is rejected here, which is deliberate, so the charges never
 change silently.
+
+**Random spins on the host and on the device (2026-09-27).**
+`initialize_random_spins()` sets the spins uniformly on the sphere
+phi^2 = f^2 (hyperspherical angles, rejection sampling, `ModelARndm`) and sets
+the charges to zero; the zeroing draws no random numbers, so the spins are
+the same as before it was added. The initializations are:
+
+| `"initialization"` | spins | charges | where |
+|---|---|---|---|
+| `"default"` | random | zero | device for Kokkos vectors, else host |
+| `"default-host"` | random | zero | always host |
+| `"randomspins-gaussiancharges"` | random | gaussian, zero total | always host |
+
+On the device (`initialize_random_spins_kokkos()`, `src/RandomSpins.cxx`) each
+site draws four gaussians by Box-Muller and normalizes them to length f, from
+a `Kokkos::Random_XorShift64_Pool` made once per run. Its seed is a separate
+64-bit seed per rank, `ModelARndm->device_seed()`, from its own `seed_seq` of
+the input `seed`, so the host seeds are unchanged. The pool states advance
+with use, so each event gets new numbers. Which state a site draws from
+depends on GPU thread scheduling, so the device fields have the same
+distribution as the host ones but are not bit-for-bit reproducible, even with
+the same seed, and depend on the decomposition. Use `"default-host"` when a run
+must be reproducible exactly, and `"randomspins-gaussiancharges"` (always host)
+for comparisons with SuperQuench. `tests/random_spins_check.cxx` checks the
+moments of both versions.
 
 ## Old JSON compatibility
 

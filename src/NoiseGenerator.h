@@ -78,7 +78,19 @@ public:
     sequence.generate(seeds.begin(), seeds.end());
     // Take the seed according to our rank
     rng.seed(seeds[rank]);
+
+    // A separate 64-bit seed per rank for the device random numbers (the
+    // Kokkos pool in the GPU build). It comes from its own seed_seq, since
+    // seed_seq::generate depends on how many values are requested; so the
+    // host seeds above are unchanged.
+    std::seed_seq dsequence = {baseSeed, 1};
+    std::vector<unsigned int> dseeds(2 * size, 0);
+    dsequence.generate(dseeds.begin(), dseeds.end());
+    device_seed_ = (uint64_t(dseeds[2 * rank]) << 32) | dseeds[2 * rank + 1];
   }
+
+  //! Seed of this rank for the device random numbers
+  uint64_t device_seed() const { return device_seed_; }
 
   ~NoiseGenerator() {}
 
@@ -147,6 +159,7 @@ public:
 
 private:
   RNGType rng;
+  uint64_t device_seed_ = 0;
   // Normal distribution with variance 1
   std::normal_distribution<PetscReal> normalDistribution;
   // Flat distribution between -sqrt(3) .. sqrt(3) with variance 1

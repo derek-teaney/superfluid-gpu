@@ -7,6 +7,8 @@
 #include <memory>
 #include <sstream>
 
+// First: PETSc requires its Kokkos headers before any other PETSc header
+#include "KokkosTypes.h"
 #include "ModelA.h"
 #include "Profiling.h"
 #include "Stepper.h"
@@ -23,9 +25,23 @@ void initialize_event(const int &ievent, ModelA *const model,
   std::string initialization = inputs["initialization"];
 
   if (initialization == "default") {
-    // Random spins on the sphere with zero charges
+    // Random spins on the sphere with zero charges; drawn on the device for
+    // Kokkos vectors, where the fields are statistically but not bit-for-bit
+    // reproducible (see RandomSpins.h)
+#ifdef SFGPU_KOKKOS
+    if (is_kokkos_vec(model->solution)) {
+      model->initialize_random_spins_kokkos();
+    } else {
+      model->initialize_random_spins();
+    }
+#else
     model->initialize_random_spins();
-    model->zero_charges();
+#endif
+  } else if (initialization == "default-host") {
+    // Same as "default", always drawn on the host: reproducible, and
+    // independent of the device and of the decomposition for a given
+    // number of ranks
+    model->initialize_random_spins();
   } else if (initialization == "loadfile") {
     // Load a standardized initial condition from an HDF5 snapshot. The
     // "loadfile" input is the filename stem; the file itself is
@@ -34,7 +50,8 @@ void initialize_event(const int &ievent, ModelA *const model,
     model->read(fname);
   } else if (initialization == "randomspins-gaussiancharges") {
     // Random spins with gaussian charges of zero total, as in SuperQuench's
-    // "randomspins". Kept for the regression runs against SuperQuench.
+    // "randomspins". Kept for the regression runs against SuperQuench, so
+    // always on the host, with SuperQuench's random numbers.
     model->initialize_random_spins();
     model->initialize_gaussian_charges();
   } else if (initialization == "gaussians") {
@@ -46,7 +63,7 @@ void initialize_event(const int &ievent, ModelA *const model,
   } else {
     throw std::runtime_error(
         "Unknown initialization type: " + initialization +
-        ". Please use one of the following: default, loadfile, "
+        ". Please use one of the following: default, default-host, loadfile, "
         "randomspins-gaussiancharges, gaussians, spinwaves.");
   }
 }
@@ -178,7 +195,9 @@ void Run(nlohmann::json &inputs) {
   int nevents = std::max(ahandler.nevents, 1);
   for (int i = 0; i < nevents; i++) {
     atime.reset();
+    PetscLogEventBegin(Profiling::get().init_event, 0, 0, 0, 0);
     initialize_event(i, &model, inputs);
+    PetscLogEventEnd(Profiling::get().init_event, 0, 0, 0, 0);
     run_event(i, &model, step.get(), inputs);
     ahandler.current_event++;
   }

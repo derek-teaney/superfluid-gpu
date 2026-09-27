@@ -131,8 +131,10 @@ Kept per user directive:
 - `writeFrequency` snapshot output (barely used but useful for plotting).
 - `initialize_random_spins()`, `initialize_gaussian_charges()`.
 
-Remaining initialization branches: `default` (random spins, zero charges),
-`randomspins-gaussiancharges` (SuperQuench's `randomspins`), `loadfile`,
+Remaining initialization branches: `default` (random spins, zero charges;
+on the device for Kokkos vectors since 2026-09-27), `default-host` (the same,
+always on the host), `randomspins-gaussiancharges` (SuperQuench's
+`randomspins`), `loadfile`,
 `gaussians`, `spinwaves`.
 
 ## Phase 1 + 2 — done (`873e606`)

@@ -16,6 +16,8 @@ struct Profiling {
   PetscLogEvent ideal_step, diffusion_step;
   PetscLogEvent ghost_exchange, ideal_kick, ideal_rotate, diffusion_stencil;
   PetscLogEvent ref_copy;
+  // The initial condition of each event (initialize_event in SuperPions.cxx)
+  PetscLogEvent init_event;
 
   // Approximate flops per site, counted by hand from the loop bodies in
   // Stepper.cxx. Used only for the Mflop/s column of -log_view.
@@ -40,6 +42,7 @@ private:
     PetscLogEventRegister("IdealRotate", 0, &ideal_rotate);
     PetscLogEventRegister("DiffusionStencil", 0, &diffusion_stencil);
     PetscLogEventRegister("RefVecCopy", 0, &ref_copy);
+    PetscLogEventRegister("InitEvent", 0, &init_event);
   }
 };
 

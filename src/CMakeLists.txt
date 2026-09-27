@@ -4,6 +4,7 @@ add_library(modelg
     measurer_output.cxx
     Stepper.cxx
     NoiseGenerator.cxx
+    RandomSpins.cxx
     initialize.cxx
 )
 
