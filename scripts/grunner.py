@@ -146,6 +146,7 @@ def prlmrun(
     nodeid=False,
     interactive=False,
     gpu=False,
+    account=None,
 ):
     """Write (and unless dry_run, submit) a Perlmutter job script.
 
@@ -155,6 +156,7 @@ def prlmrun(
     Kokkos vectors. Uses $MODELGPATH/build-gpu and sources
     setupprlm-gpu.sh inside the job, whatever environment was loaded at
     submission.
+    account: overrides the default account above.
     """
     if gpu:
         modelgpath = os.environ.get("MODELGPATH")
@@ -210,13 +212,15 @@ def prlmrun(
         # threads, and -c counts hardware threads
         tasks = int(nnodes * 4)
         cpuspertask = 32
-        account = "m3722_g"
+        default_account = "m3722_g"
         constraint = "gpu"
     else:
         tasks = int(nnodes * 128)
         cpuspertask = int(2 * 128 / (tasks / nnodes))
-        account = "m3722"
+        default_account = "m3722"
         constraint = "cpu"
+    if account is None:
+        account = default_account
     print("#!/bin/bash", file=fh)
     print("#SBATCH -A {}".format(account), file=fh)
     print("#SBATCH -C {}".format(constraint), file=fh)
