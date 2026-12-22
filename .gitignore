@@ -9,3 +9,6 @@ build/
 build-gpu/
 build-omp/
 __pycache__/
+build-cpu/
+*.log
+.clangd
