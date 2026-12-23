@@ -65,12 +65,28 @@ void initialize_event(const int &ievent, ModelA *const model,
     // <loadfile>_save.h5 (same convention as ModelA::write()).
     std::string fname = inputs["loadfile"].get<std::string>();
     model->read(fname);
-  } else if (initialization == "randomspins-gaussiancharges") {
-    // Random spins with gaussian charges of zero total, as in SuperQuench's
-    // "randomspins". Kept for the regression runs against SuperQuench, so
-    // always on the host, with SuperQuench's random numbers.
-    model->initialize_random_spins();
-    model->initialize_gaussian_charges();
+  } else if (initialization == "randomspins-gaussiancharges" or
+             initialization == "ordered-gaussiancharges") {
+    // Random spins (or, for "ordered-...", phi = (f,0,0,0)) with charges of
+    // zero total: gaussian, as in SuperQuench's "randomspins", times
+    // charge_amplitude (default 1: the original charges bit for bit); or with
+    // "charge_kick": "cos" the single mode rho_01 = amp chi cos(2 pi q x/L),
+    // q = charge_kick_q. Always on the host, with SuperQuench's random
+    // numbers, so +eps and -eps give the same spins and opposite charges.
+    const double amp = inputs.value("charge_amplitude", 1.);
+    const std::string kick = inputs.value("charge_kick", std::string("gaussian"));
+    if (initialization == "ordered-gaussiancharges") {
+      model->initialize_ordered_spins();
+    } else {
+      model->initialize_random_spins();
+    }
+    if (kick == "gaussian") {
+      model->initialize_gaussian_charges(amp);
+    } else if (kick == "cos") {
+      model->initialize_cos_charge(amp, inputs.value("charge_kick_q", 8));
+    } else {
+      throw std::runtime_error("charge_kick must be \"gaussian\" or \"cos\"");
+    }
   } else if (initialization == "gaussians") {
     model->initialize(initialize_gaussians, &inputs["gaussians"]);
     model->write(inputs["outputfiletag"].get<std::string>() + "_initial");
@@ -81,7 +97,8 @@ void initialize_event(const int &ievent, ModelA *const model,
     throw std::runtime_error(
         "Unknown initialization type: " + initialization +
         ". Please use one of the following: default, default-host, loadfile, "
-        "randomspins-gaussiancharges, gaussians, spinwaves.");
+        "randomspins-gaussiancharges, ordered-gaussiancharges, gaussians, "
+        "spinwaves.");
   }
 }
 
@@ -202,6 +219,17 @@ void run_event(const int &ievent, ModelA *const model, Stepper *const step,
     VecDuplicate(model->solution, &refvec);
   }
 
+  // Charge kick: optional band limit of the initial charges, then keep them
+  // (divided by charge_amplitude)
+  const double kick_kmax = inputs.value("charge_kick_kmax", -1.);
+  if (kick_kmax > 0.) {
+    measurer.bandLimitCharges(&model->solution, kick_kmax);
+  }
+  if (ahandler.saveFrequencyKick > 0) {
+    measurer.setupChargeKick(&model->solution,
+                             inputs.value("charge_amplitude", 1.));
+  }
+
   // Start the loop
   size_t next_coarsening = 0;
   const double tiny = 1.e-10;
@@ -220,6 +248,19 @@ void run_event(const int &ievent, ModelA *const model, Stepper *const step,
                   "%g\n",
                   ahandler.current_event, steps, (double)atime.dt(),
                   (double)atime.t(), (double)atime.tfinal());
+      PetscLogEventEnd(measurements, 0, 0, 0, 0);
+      PetscLogStagePop();
+    }
+
+    // on separate frequency: charge-kick response
+    if (ahandler.saveFrequencyKick > 0 and
+        steps % ahandler.saveFrequencyKick == 0) {
+      PetscLogStagePush(prof.measure_stage);
+      PetscLogEventBegin(measurements, 0, 0, 0, 0);
+      measurer.measure_charge_kick(&model->solution);
+      if (rank == 0) {
+        measurer_output->save_charge_kick();
+      }
       PetscLogEventEnd(measurements, 0, 0, 0, 0);
       PetscLogStagePop();
     }

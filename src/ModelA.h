@@ -149,6 +149,17 @@ struct ModelAHandlerData {
   // one of the stepper. (grad n)^2 uses forward differences on the three axes.
   bool measure_n0relation = false;
 
+  // Charge-kick diagnostics (Measurer::setupChargeKick, measure_charge_kick).
+  // The initial charges divided by charge_amplitude, eta_c(x), are kept in
+  // Fourier space; every saveFrequencyKick steps (-1: off) the charge
+  // response sum_shell Re[rho_c(k,t) eta_c(k)*] is written (dataset kick_X),
+  // and with kick_twist the twist response for the bare unit field and for
+  // the field flowed by linear diffusion to smoothing lengths^2 kick_flow_l2
+  // (u(k) = exp(-l2 khat^2/2) n(k); datasets kick_XT0, kick_XT, kick_Z).
+  int saveFrequencyKick = -1;
+  bool kick_twist = false;
+  std::vector<double> kick_flow_l2;
+
   // Coarsening: at time_start_coarsening, duplicate the solution and apply
   // pure diffusion for a diffusion time timesteps_coarsening * dt (with
   // analytical_coarsening: 1/(Gamma k_1^2), see ModelAData::coarsening_times),
@@ -189,6 +200,11 @@ struct ModelAHandlerData {
     n0_histogram_bins = params.value("n0_histogram_bins", n0_histogram_bins);
     measure_n0relation =
         params.value("measure_n0relation", measure_n0relation);
+    saveFrequencyKick = params.value("saveFrequencyKick", saveFrequencyKick);
+    kick_twist = params.value("kick_twist", kick_twist);
+    if (params.contains("kick_flow_l2")) {
+      kick_flow_l2 = params["kick_flow_l2"].get<std::vector<double>>();
+    }
     if (n0_histogram_bins < 0) {
       throw std::runtime_error("n0_histogram_bins must be >= 0");
     }
@@ -250,6 +266,10 @@ struct ModelAHandlerData {
                 n0_histogram_bins);
     PetscPrintf(PETSC_COMM_WORLD, "measure_n0relation = %s\n",
                 (measure_n0relation ? "true" : "false"));
+    PetscPrintf(PETSC_COMM_WORLD,
+                "saveFrequencyKick = %d, kick_twist = %s, %zu flow lengths\n",
+                saveFrequencyKick, (kick_twist ? "true" : "false"),
+                kick_flow_l2.size());
 
     std::string starts;
     for (const double t_s : time_start_coarsening) {
@@ -622,8 +642,11 @@ public:
   }
 
   // Routine that initializes charge fields according to a gaussian distribution
-  // and subtracts the total charge afterwards
-  PetscErrorCode initialize_gaussian_charges() {
+  // and subtracts the total charge afterwards. Each charge is
+  // amp * sqrt(chi) * normal, so amp = 1 is the original behaviour bit for bit
+  // and amp = -eps gives exactly the negative of amp = +eps (same random
+  // numbers; the spins are drawn before the charges and do not depend on amp).
+  PetscErrorCode initialize_gaussian_charges(const PetscScalar amp = 1.) {
     // This Get a pointer to do the calculation
     PetscScalar ****u;
     PetscCall(DMDAVecGetArrayDOF(domain, solution, &u));
@@ -651,7 +674,7 @@ public:
             }
 
             // Generate gaussian random numbers for charges
-            u[k][j][i][L] = sqrt(chi) * ModelARndm->normal();
+            u[k][j][i][L] = amp * (sqrt(chi) * ModelARndm->normal());
 
             // Accumulate the total charge in a Buffer
             charge_sum_local[L] += u[k][j][i][L];
@@ -681,6 +704,48 @@ public:
 
     PetscCall(DMDAVecRestoreArrayDOF(domain, solution, &u));
 
+    return (0);
+  }
+
+  // Ordered start: phi = (f, 0, 0, 0) on every site, zero charges. No random
+  // numbers are drawn.
+  PetscErrorCode initialize_ordered_spins() {
+    PetscScalar ****u;
+    PetscCall(DMDAVecGetArrayDOF(domain, solution, &u));
+    PetscInt i, j, k, xstart, ystart, zstart, xdimension, ydimension,
+        zdimension;
+    PetscCall(DMDAGetCorners(domain, &xstart, &ystart, &zstart, &xdimension,
+                             &ydimension, &zdimension));
+    const PetscReal R = sqrt(data.acoefficients.f2(data.atime.t()));
+    for (k = zstart; k < zstart + zdimension; k++)
+      for (j = ystart; j < ystart + ydimension; j++)
+        for (i = xstart; i < xstart + xdimension; i++)
+          for (PetscInt L = 0; L < ModelAData::Ndof; L++)
+            u[k][j][i][L] = (L == 0) ? R : 0.;
+    PetscCall(DMDAVecRestoreArrayDOF(domain, solution, &u));
+    return (0);
+  }
+
+  // Single-mode kick: sets the charges to zero except
+  // rho_01 = A_1 = amp * chi * cos(2 pi q x / NX) (x = lattice index i).
+  PetscErrorCode initialize_cos_charge(const PetscScalar amp, const int q) {
+    constexpr auto PI = 3.14159265358979323846;
+    PetscScalar ****u;
+    PetscCall(DMDAVecGetArrayDOF(domain, solution, &u));
+    PetscInt i, j, k, xstart, ystart, zstart, xdimension, ydimension,
+        zdimension;
+    PetscCall(DMDAGetCorners(domain, &xstart, &ystart, &zstart, &xdimension,
+                             &ydimension, &zdimension));
+    const PetscScalar chi = data.acoefficients.chi;
+    for (k = zstart; k < zstart + zdimension; k++)
+      for (j = ystart; j < ystart + ydimension; j++)
+        for (i = xstart; i < xstart + xdimension; i++) {
+          for (PetscInt L = ModelAData::OffsetA; L < ModelAData::Ndof; L++)
+            u[k][j][i][L] = 0.;
+          u[k][j][i][ModelAData::OffsetA] =
+              amp * chi * std::cos(2. * PI * q * i / data.NX);
+        }
+    PetscCall(DMDAVecRestoreArrayDOF(domain, solution, &u));
     return (0);
   }
 

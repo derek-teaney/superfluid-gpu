@@ -44,6 +44,31 @@ measurer_output_fasthdf5::measurer_output_fasthdf5(Measurer *in,
     NN1 = {2};
     n0relation = std::make_unique<ntuple<1>>(NN1, "n0relation", file_id);
   }
+  if (ah.saveFrequencyKick > 0) {
+    const size_t nb = static_cast<size_t>(measure->getNFieldBins());
+    const size_t nflow = ah.kick_flow_l2.size();
+    NN1 = {1};
+    kick_time = std::make_unique<ntuple<1>>(NN1, "kick_time", file_id);
+    kick_eps = std::make_unique<ntuple<1>>(NN1, "kick_eps", file_id);
+    NN1 = {nb};
+    kick_kbins = std::make_unique<ntuple<1>>(NN1, "kick_kbins", file_id);
+    kick_nshell = std::make_unique<ntuple<1>>(NN1, "kick_Nshell", file_id);
+    std::array<size_t, 2> K2{2, nb};
+    kick_N = std::make_unique<ntuple<2>>(K2, "kick_N", file_id);
+    K2 = {4, nb};
+    kick_X = std::make_unique<ntuple<2>>(K2, "kick_X", file_id);
+    if (ah.kick_twist) {
+      K2 = {2, nb};
+      kick_XT0 = std::make_unique<ntuple<2>>(K2, "kick_XT0", file_id);
+      if (nflow > 0) {
+        K2 = {2 * nflow, nb};
+        kick_XT = std::make_unique<ntuple<2>>(K2, "kick_XT", file_id);
+        NN1 = {nflow};
+        kick_Z = std::make_unique<ntuple<1>>(NN1, "kick_Z", file_id);
+        kick_l2 = std::make_unique<ntuple<1>>(NN1, "kick_l2", file_id);
+      }
+    }
+  }
 
   std::array<size_t, 2> NN2{Measurer::NObs,
                             static_cast<size_t>(measure->getN())};
@@ -337,3 +362,38 @@ void measurer_output_txt::save(const std::string &what) {
     PetscViewerASCIIPrintf(averages_asciiviewer, "\n");
   }
 }
+
+#ifndef MODELA_NO_HDF5
+void measurer_output_fasthdf5::save_charge_kick() {
+  const auto &ah = measure->getModel()->data.ahandler;
+  if (!kick_static_written) {
+    kick_eps->row[0] = measure->kick_eps;
+    kick_eps->fill();
+    kick_kbins->row = measure->field_kbins;
+    kick_kbins->fill();
+    kick_nshell->row = measure->field_Nshell;
+    kick_nshell->fill();
+    kick_N->row = measure->kick_N;
+    kick_N->fill();
+    if (kick_l2) {
+      kick_l2->row = ah.kick_flow_l2;
+      kick_l2->fill();
+    }
+    kick_static_written = true;
+  }
+  kick_time->row[0] = measure->getModel()->data.atime.t();
+  kick_time->fill();
+  kick_X->row = measure->kick_X;
+  kick_X->fill();
+  if (kick_XT0) {
+    kick_XT0->row = measure->kick_XT0;
+    kick_XT0->fill();
+  }
+  if (kick_XT) {
+    kick_XT->row = measure->kick_XT;
+    kick_XT->fill();
+    kick_Z->row = measure->kick_Z;
+    kick_Z->fill();
+  }
+}
+#endif

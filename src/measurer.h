@@ -271,6 +271,18 @@ public:
   std::vector<double> field_PVV;      // mean |V_a(k)|^2 per bin (only with
                                       // vector_spectra)
 
+  // Charge-kick diagnostics (setupChargeKick, measure_charge_kick), binned
+  // like the field spectra; each entry is sum over the shell of
+  // weight * Re[f(k) eta_c(k)*] / N^6 (no division by the mode count), with
+  // eta_c = initial charge c divided by kick_eps (c = 0..2 axial, 3..5 vector).
+  double kick_eps = 0.;
+  std::vector<double> kick_N;   // 2 x nb: sum |eta|^2, axial and vector
+  std::vector<double> kick_X;   // 4 x nb: rho_A.eta_A, rho_V.eta_V,
+                                //         rho_A.eta_V, rho_V.eta_A
+  std::vector<double> kick_XT0; // 2 x nb: T_A[n].eta_A, T_V[n].eta_V
+  std::vector<double> kick_XT;  // (2 Nflow) x nb: the same for each flowed u
+  std::vector<double> kick_Z;   // Nflow: <u.u> of the flowed unit field
+
   // Precomputed per-mode bin index, weight, and |k| for the half-spectrum
   // (size N*N*(N/2+1), built once in the constructor).
   std::vector<int> field_bin_map;
@@ -448,6 +460,7 @@ public:
 
   virtual ~Measurer() {
     finalizeAnalyticalCoarsening();
+    freeChargeKick();
 #ifdef SFGPU_CUFFT
     if (d_field_ft_buf) cudaFree(d_field_ft_buf);
     if (d_field_bin_map) cudaFree(d_field_bin_map);
@@ -509,6 +522,22 @@ public:
   void analyticalCoarsenedField(double tau, Vec *out);
   void finalizeAnalyticalCoarsening();
 
+  // Charge kick. setupChargeKick stores eta_c(k) = rho_c(k, t=0)/eps for the
+  // six charges on rank 0 (device memory; GPU build only) and the norms
+  // kick_N. measure_charge_kick fills kick_X and, with kick_twist, kick_XT0,
+  // kick_XT and kick_Z. The twist of a field u for charge c is the rate of
+  // change of rho_c in the ideal step at H = 0 with phi replaced by u:
+  //   axial l:  u_0 lap u_l - u_l lap u_0,
+  //   vector s: u_s1 lap u_s2 - u_s2 lap u_s1  (s1 = s+1, s2 = s+2 mod 3),
+  // so that d rho/dt (ideal, H = 0) = f^2 T[n]. u = n (bare) or n flowed to
+  // u(k) = exp(-l2 khat^2 / 2) n(k). Collective.
+  void setupChargeKick(Vec *solution, double eps);
+  // Removes from the six charges of solution every Fourier mode with
+  // |k| >= kmax (|k| = 2 pi |n| / L; the k = 0 mode is kept). Linear, so
+  // +eps and -eps stay exact negatives. Collective; GPU build only.
+  void bandLimitCharges(Vec *solution, double kmax);
+  void measure_charge_kick(Vec *solution);
+
   ModelA *getModel() { return model; }
   PetscInt getN() { return N; }
   int getNTopchargeBins() { return NtopchargeBins; }
@@ -566,6 +595,20 @@ private:
   cufftDoubleComplex *d_coarse_ft = nullptr;
   cufftDoubleComplex *d_coarse_work = nullptr;
 #endif
+
+  // Charge kick buffers on rank 0 (device): eta (6 spectra), the unit
+  // field or its flowed version (4 real fields), their spectra (4), one
+  // real work field and one work spectrum
+#ifdef SFGPU_CUFFT
+  cufftDoubleComplex *d_kick_eta = nullptr;
+  cufftDoubleComplex *d_kick_nk = nullptr;
+  cufftDoubleComplex *d_kick_work = nullptr;
+  double *d_kick_u = nullptr;
+  double *d_kick_T = nullptr;
+#endif
+  void ensureDeviceBinMap();
+  void kickGatherComponent(Vec *solution, PetscInt c, double *dst);
+  void freeChargeKick();
 
   ModelA *model;
   PetscInt N;

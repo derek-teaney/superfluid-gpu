@@ -59,6 +59,8 @@ public:
   // Diffusion time tau of the last coarsening spectrum (and tau/dt), and
   // the start time t_start of its coarsening
   void save_coarsening_time(double tau, double step, double t_start);
+  // Charge-kick diagnostics (Measurer::measure_charge_kick)
+  void save_charge_kick();
   // A string attribute on the root group of the file (e.g. code_commit)
   void write_attribute(const std::string &name, const std::string &value);
 
@@ -133,6 +135,10 @@ private:
   std::unique_ptr<ntuple<1>> coarsen_ReC;
   std::unique_ptr<ntuple<1>> coarsen_PVV; // only with vector_spectra
   std::unique_ptr<ntuple<1>> coarsen_step; // tau / dt (not an integer)
+  std::unique_ptr<ntuple<1>> kick_time, kick_kbins, kick_nshell, kick_l2,
+      kick_eps, kick_Z;
+  std::unique_ptr<ntuple<2>> kick_N, kick_X, kick_XT0, kick_XT;
+  bool kick_static_written = false;
   std::unique_ptr<ntuple<1>> coarsen_time; // diffusion time tau
   std::unique_ptr<ntuple<1>> coarsen_tstart; // start of its coarsening
   std::unique_ptr<ntuple<1>> coarsen_kbins;
