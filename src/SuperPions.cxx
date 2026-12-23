@@ -188,6 +188,7 @@ void run_event(const int &ievent, ModelA *const model, Stepper *const step,
   if (rank == 0) {
     measurer_output = std::make_unique<measurer_output_fasthdf5>(
         &measurer, filename, file_access);
+    measurer_output->write_attribute("code_commit", gitversion);
   }
 
   // With -profile_refcopy, time one VecCopy of the solution per step. It moves

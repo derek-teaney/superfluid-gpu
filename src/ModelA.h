@@ -133,6 +133,12 @@ struct ModelAHandlerData {
   bool vector_spectra = false;
   int writeFrequency = -1;
   bool compute_energy = false;
+  // Local spin direction n = phi/|phi| at every measurement: volume averages
+  // of n_0, n_0^2, n_0^3, n_0^4 (dataset n0moments), and with
+  // n0_histogram_bins > 0 the site histogram of n_0 on [-1, 1] as a
+  // probability density (dataset n0hist). n_0 is the component along H.
+  bool measure_nmoments = false;
+  int n0_histogram_bins = 0;
 
   // Coarsening: at time_start_coarsening, duplicate the solution and apply
   // pure diffusion for a diffusion time timesteps_coarsening * dt (with
@@ -170,6 +176,11 @@ struct ModelAHandlerData {
     vector_spectra = params.value("vector_spectra", vector_spectra);
     writeFrequency = params.value("writeFrequency", writeFrequency);
     compute_energy = params.value("compute_energy", compute_energy);
+    measure_nmoments = params.value("measure_nmoments", measure_nmoments);
+    n0_histogram_bins = params.value("n0_histogram_bins", n0_histogram_bins);
+    if (n0_histogram_bins < 0) {
+      throw std::runtime_error("n0_histogram_bins must be >= 0");
+    }
 
     if (params.contains("coarsening_settings")) {
       auto &cs = params["coarsening_settings"];
@@ -222,6 +233,10 @@ struct ModelAHandlerData {
     PetscPrintf(PETSC_COMM_WORLD, "writeFrequency = %d\n", writeFrequency);
     PetscPrintf(PETSC_COMM_WORLD, "compute_energy = %s\n",
                 (compute_energy ? "true" : "false"));
+    PetscPrintf(PETSC_COMM_WORLD, "measure_nmoments = %s\n",
+                (measure_nmoments ? "true" : "false"));
+    PetscPrintf(PETSC_COMM_WORLD, "n0_histogram_bins = %d\n",
+                n0_histogram_bins);
 
     std::string starts;
     for (const double t_s : time_start_coarsening) {

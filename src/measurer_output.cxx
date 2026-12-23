@@ -31,6 +31,15 @@ measurer_output_fasthdf5::measurer_output_fasthdf5(Measurer *in,
   NN1 = {1};
   timeout = std::make_unique<ntuple<1>>(NN1, "timeout", file_id);
   energy = std::make_unique<ntuple<1>>(NN1, "energy", file_id);
+  const auto &ah = measure->getModel()->data.ahandler;
+  if (ah.measure_nmoments) {
+    NN1 = {4};
+    n0moments = std::make_unique<ntuple<1>>(NN1, "n0moments", file_id);
+  }
+  if (ah.n0_histogram_bins > 0) {
+    NN1 = {static_cast<size_t>(ah.n0_histogram_bins)};
+    n0hist = std::make_unique<ntuple<1>>(NN1, "n0hist", file_id);
+  }
 
   std::array<size_t, 2> NN2{Measurer::NObs,
                             static_cast<size_t>(measure->getN())};
@@ -114,6 +123,23 @@ measurer_output_fasthdf5::measurer_output_fasthdf5(Measurer *in,
 
 measurer_output_fasthdf5::~measurer_output_fasthdf5() { H5Fclose(file_id); }
 
+void measurer_output_fasthdf5::write_attribute(const std::string &name,
+                                               const std::string &value) {
+  hid_t type = H5Tcopy(H5T_C_S1);
+  H5Tset_size(type, value.size() > 0 ? value.size() : 1);
+  H5Tset_strpad(type, H5T_STR_NULLTERM);
+  hid_t space = H5Screate(H5S_SCALAR);
+  if (H5Aexists(file_id, name.c_str()) > 0) {
+    H5Adelete(file_id, name.c_str());
+  }
+  hid_t attr =
+      H5Acreate2(file_id, name.c_str(), type, space, H5P_DEFAULT, H5P_DEFAULT);
+  H5Awrite(attr, type, value.c_str());
+  H5Aclose(attr);
+  H5Sclose(space);
+  H5Tclose(type);
+}
+
 void measurer_output_fasthdf5::save(const std::string &what) {
 
   timeout->row[0] = measure->getModel()->data.atime.t();
@@ -126,6 +152,15 @@ void measurer_output_fasthdf5::save(const std::string &what) {
 
   scalars->row = measure->OAverage;
   scalars->fill();
+
+  if (n0moments) {
+    n0moments->row = measure->n0moments;
+    n0moments->fill();
+  }
+  if (n0hist) {
+    n0hist->row = measure->n0hist;
+    n0hist->fill();
+  }
 
   wallx->row = measure->wallX.v;
   wally->row = measure->wallY.v;

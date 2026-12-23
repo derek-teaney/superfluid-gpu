@@ -605,6 +605,99 @@ static PetscErrorCode field_component_kokkos(DM da, Vec U, PetscInt c, DM da1,
 }
 #endif
 
+#ifdef SFGPU_KOKKOS
+// Sums of n_0^p (p = 1..4) over the local sites, n = phi/|phi|
+struct N0Moments {
+  double v[4];
+  KOKKOS_INLINE_FUNCTION N0Moments() {
+    for (int p = 0; p < 4; p++) v[p] = 0.;
+  }
+  KOKKOS_INLINE_FUNCTION N0Moments &operator+=(const N0Moments &b) {
+    for (int p = 0; p < 4; p++) v[p] += b.v[p];
+    return *this;
+  }
+};
+namespace Kokkos {
+template <> struct reduction_identity<N0Moments> {
+  KOKKOS_FORCEINLINE_FUNCTION static N0Moments sum() { return N0Moments(); }
+};
+} // namespace Kokkos
+
+// n_0 = phi_0/|phi| at every local site: moment sums into mom, and with
+// nbins > 0 the counts of n_0 in nbins equal bins on [-1, 1] into counts.
+// A free function because nvcc rejects device lambdas in private members.
+static PetscErrorCode n0_stats_kokkos(DM da, Vec U, int nbins, double mom[4],
+                                      std::vector<double> &counts) {
+  PetscFunctionBeginUser;
+  PetscInt xs, ys, zs, xm, ym, zm;
+  PetscCall(DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm));
+  ConstNodeView u;
+  PetscCall(DMDAVecGetKokkosOffsetViewDOF(da, U, &u));
+  // One team per z-plane: the team counts its plane into a histogram in
+  // scratch (shared) memory, then adds it to the global one, so the global
+  // atomics are nb per plane instead of one per site.
+  const int nb = nbins > 0 ? nbins : 1;
+  Kokkos::View<unsigned long long *> h("n0hist", nb);
+  using TeamPol = Kokkos::TeamPolicy<>;
+  using Team = TeamPol::member_type;
+  using ScratchHist =
+      Kokkos::View<unsigned int *,
+                   Kokkos::DefaultExecutionSpace::scratch_memory_space,
+                   Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+  const size_t bytes = ScratchHist::shmem_size(nb);
+  const PetscInt nplane = ym * xm;
+  N0Moments acc;
+  Kokkos::parallel_reduce(
+      "N0Stats",
+      TeamPol(zm, Kokkos::AUTO).set_scratch_size(0, Kokkos::PerTeam(bytes)),
+      KOKKOS_LAMBDA(const Team &team, N0Moments &tot) {
+        const PetscInt k = zs + team.league_rank();
+        ScratchHist sh(team.team_scratch(0), nb);
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nb),
+                             [&](int b) { sh(b) = 0; });
+        team.team_barrier();
+        N0Moments sum;
+        Kokkos::parallel_reduce(
+            Kokkos::TeamThreadRange(team, nplane),
+            [&](PetscInt idx, N0Moments &a) {
+              const PetscInt j = ys + idx / xm, i = xs + idx % xm;
+              double p2 = 0.;
+              for (int c = 0; c < ModelAData::Nphi; c++) {
+                p2 += u(k, j, i, c) * u(k, j, i, c);
+              }
+              const double n0 = p2 > 0. ? u(k, j, i, 0) / sqrt(p2) : 0.;
+              const double n02 = n0 * n0;
+              a.v[0] += n0;
+              a.v[1] += n02;
+              a.v[2] += n02 * n0;
+              a.v[3] += n02 * n02;
+              if (nbins > 0) {
+                int b = static_cast<int>((n0 + 1.) * 0.5 * nbins);
+                b = b < 0 ? 0 : (b >= nbins ? nbins - 1 : b);
+                Kokkos::atomic_inc(&sh(b));
+              }
+            },
+            sum);
+        team.team_barrier();
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nb), [&](int b) {
+          if (sh(b) > 0) {
+            Kokkos::atomic_add(&h(b), static_cast<unsigned long long>(sh(b)));
+          }
+        });
+        Kokkos::single(Kokkos::PerTeam(team), [&]() { tot += sum; });
+      },
+      Kokkos::Sum<N0Moments>(acc));
+  Kokkos::fence();
+  PetscCall(DMDAVecRestoreKokkosOffsetViewDOF(da, U, &u));
+  for (int p = 0; p < 4; p++) mom[p] = acc.v[p];
+  if (nbins > 0) {
+    auto hh = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), h);
+    for (int b = 0; b < nbins; b++) counts[b] = static_cast<double>(hh(b));
+  }
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+#endif
+
 #ifdef SFGPU_CUFFT
 // GPU kernel: bin scale*|ft(k)|^2 of the half spectrum ft (device memory)
 // into the radial shells with atomic adds. A free function because nvcc
@@ -1624,4 +1717,57 @@ void Measurer::computeDerivedObs() {
   fftw->execute(wallXPhase, wallXPhase_k);
   fftw->execute(wallYPhase, wallYPhase_k);
   fftw->execute(wallZPhase, wallZPhase_k);
+}
+
+// Moments and site histogram of n_0 = phi_0/|phi| (collective; the results
+// are on rank 0). Sites with |phi| = 0 count as n_0 = 0.
+void Measurer::computeN0Stats(Vec *solution) {
+  DM &da = model->domain;
+  const int nbins = model->data.ahandler.n0_histogram_bins;
+  double mom[4] = {0., 0., 0., 0.};
+  std::vector<double> counts(nbins > 0 ? nbins : 0, 0.);
+#ifdef SFGPU_KOKKOS
+  if (is_kokkos_vec(*solution)) {
+    n0_stats_kokkos(da, *solution, nbins, mom, counts);
+  } else
+#endif
+  {
+    PetscInt xs, ys, zs, xm, ym, zm;
+    DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm);
+    PetscScalar ****u;
+    DMDAVecGetArrayDOFRead(da, *solution, &u);
+    for (PetscInt k = zs; k < zs + zm; k++) {
+      for (PetscInt j = ys; j < ys + ym; j++) {
+        for (PetscInt i = xs; i < xs + xm; i++) {
+          double p2 = 0.;
+          for (int c = 0; c < ModelAData::Nphi; c++) {
+            p2 += u[k][j][i][c] * u[k][j][i][c];
+          }
+          const double n0 = p2 > 0. ? u[k][j][i][0] / std::sqrt(p2) : 0.;
+          const double n02 = n0 * n0;
+          mom[0] += n0;
+          mom[1] += n02;
+          mom[2] += n02 * n0;
+          mom[3] += n02 * n02;
+          if (nbins > 0) {
+            int b = static_cast<int>((n0 + 1.) * 0.5 * nbins);
+            b = b < 0 ? 0 : (b >= nbins ? nbins - 1 : b);
+            counts[b] += 1.;
+          }
+        }
+      }
+    }
+    DMDAVecRestoreArrayDOFRead(da, *solution, &u);
+  }
+  const double nsites = static_cast<double>(N) * N * N;
+  double gmom[4];
+  MPI_Reduce(mom, gmom, 4, MPI_DOUBLE, MPI_SUM, 0, PETSC_COMM_WORLD);
+  for (int p = 0; p < 4; p++) n0moments[p] = gmom[p] / nsites;
+  if (nbins > 0) {
+    n0hist.assign(nbins, 0.);
+    MPI_Reduce(counts.data(), n0hist.data(), nbins, MPI_DOUBLE, MPI_SUM, 0,
+               PETSC_COMM_WORLD);
+    // probability density on [-1, 1]: bin width 2/nbins
+    for (auto &x : n0hist) x *= nbins / (2. * nsites);
+  }
 }

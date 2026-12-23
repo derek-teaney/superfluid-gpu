@@ -59,6 +59,8 @@ public:
   // Diffusion time tau of the last coarsening spectrum (and tau/dt), and
   // the start time t_start of its coarsening
   void save_coarsening_time(double tau, double step, double t_start);
+  // A string attribute on the root group of the file (e.g. code_commit)
+  void write_attribute(const std::string &name, const std::string &value);
 
 private:
   Measurer *measure;
@@ -70,6 +72,9 @@ private:
   std::unique_ptr<ntuple<1>> timeout;
   // Total energy (see Measurer::energy)
   std::unique_ptr<ntuple<1>> energy;
+  // n_0 moments and site histogram (see Measurer::computeN0Stats)
+  std::unique_ptr<ntuple<1>> n0moments;
+  std::unique_ptr<ntuple<1>> n0hist;
 
   // Output
   std::unique_ptr<ntuple<2>> wallx;

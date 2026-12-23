@@ -238,6 +238,11 @@ public:
   // with forward differences for grad phi. In superfluid mode H is the
   // effective field H * sigma/f used by the ideal step. Valid on rank 0 only.
   PetscScalar energy = 0.;
+  // Volume averages of n_0^p, p = 1..4, n = phi/|phi| (rank 0 after the
+  // reduction), and the site histogram of n_0 on [-1, 1] normalised as a
+  // probability density (see computeN0Stats)
+  std::vector<double> n0moments = std::vector<double>(4, 0.);
+  std::vector<double> n0hist;
 
   // Spherically-averaged Fourier readout of the topological charge density
   // q(x) of the O(4) field (see computeTopChargeFourier in measurer.cxx).
@@ -462,6 +467,10 @@ public:
     MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
 
     computeSliceAverages(solution);
+    const auto &ah = model->data.ahandler;
+    if (ah.measure_nmoments || ah.n0_histogram_bins > 0) {
+      computeN0Stats(solution);
+    }
 
     // Take the FFT and other steps based on the data collected
     if (rank == 0) {
@@ -511,6 +520,7 @@ private:
   void computeDerivedObs();
   void computeTopChargeFourier(Vec *solution);
   void computeFieldSpectra(Vec *solution);
+  void computeN0Stats(Vec *solution);
   void setupFieldBins();
 
   // Temporary host buffer for one half-spectrum (rank 0, used by
