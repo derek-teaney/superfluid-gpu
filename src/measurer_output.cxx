@@ -40,6 +40,10 @@ measurer_output_fasthdf5::measurer_output_fasthdf5(Measurer *in,
     NN1 = {static_cast<size_t>(ah.n0_histogram_bins)};
     n0hist = std::make_unique<ntuple<1>>(NN1, "n0hist", file_id);
   }
+  if (ah.measure_n0relation) {
+    NN1 = {2};
+    n0relation = std::make_unique<ntuple<1>>(NN1, "n0relation", file_id);
+  }
 
   std::array<size_t, 2> NN2{Measurer::NObs,
                             static_cast<size_t>(measure->getN())};
@@ -160,6 +164,10 @@ void measurer_output_fasthdf5::save(const std::string &what) {
   if (n0hist) {
     n0hist->row = measure->n0hist;
     n0hist->fill();
+  }
+  if (n0relation) {
+    n0relation->row = measure->n0relation;
+    n0relation->fill();
   }
 
   wallx->row = measure->wallX.v;

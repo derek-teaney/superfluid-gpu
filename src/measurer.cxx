@@ -698,6 +698,95 @@ static PetscErrorCode n0_stats_kokkos(DM da, Vec U, int nbins, double mom[4],
 }
 #endif
 
+// One site's contributions to <n_0 A^2>/chi^2 and <n_0 (grad n)^2>.
+// c: phi, A, V at the site (A, V the stored charges); xp, yp, zp: phi at the
+// forward neighbours. A_a = rho_ab n_b is obtained from the stepper's own
+// rotation (O4Rotation with mu = -charge/chi * angle, as rotate_by_charges):
+// dn/dt = (R(+e) n - R(-e) n)/(2 e) + O(e^2), and A^2/chi^2 = |dn/dt|^2.
+O4_FUNCTION void n0_relation_site(const PetscScalar *c, const PetscScalar *A,
+                                  const PetscScalar *V, const PetscScalar *xp,
+                                  const PetscScalar *yp, const PetscScalar *zp,
+                                  PetscReal chi, double &nA2, double &ng2) {
+  constexpr int Nphi = ModelAData::Nphi;
+  auto unit = [](const PetscScalar *f, PetscScalar *n) {
+    double p2 = 0.;
+    for (int l = 0; l < Nphi; l++) p2 += f[l] * f[l];
+    const double inv = p2 > 0. ? 1. / sqrt(p2) : 0.;
+    for (int l = 0; l < Nphi; l++) n[l] = f[l] * inv;
+  };
+  PetscScalar n[Nphi], nx[Nphi], ny[Nphi], nz[Nphi];
+  unit(c, n);
+  unit(xp, nx);
+  unit(yp, ny);
+  unit(zp, nz);
+  const double e = 1e-6;
+  PetscScalar vp[ModelAData::NV], ap[ModelAData::NA], vm[ModelAData::NV],
+      am[ModelAData::NA], np[Nphi], nm[Nphi];
+  for (int s = 0; s < ModelAData::NV; s++) {
+    vp[s] = -V[s] / chi * e;
+    vm[s] = V[s] / chi * e;
+  }
+  for (int s = 0; s < ModelAData::NA; s++) {
+    ap[s] = -A[s] / chi * e;
+    am[s] = A[s] / chi * e;
+  }
+  for (int l = 0; l < Nphi; l++) {
+    np[l] = n[l];
+    nm[l] = n[l];
+  }
+  O4AlgebraHelper::O4Rotation(vp, ap, np);
+  O4AlgebraHelper::O4Rotation(vm, am, nm);
+  double w2 = 0., g2 = 0.;
+  for (int l = 0; l < Nphi; l++) {
+    const double w = (np[l] - nm[l]) / (2. * e);
+    w2 += w * w;
+    g2 += (nx[l] - n[l]) * (nx[l] - n[l]) + (ny[l] - n[l]) * (ny[l] - n[l]) +
+          (nz[l] - n[l]) * (nz[l] - n[l]);
+  }
+  nA2 = n[0] * w2;
+  ng2 = n[0] * g2;
+}
+
+#ifdef SFGPU_KOKKOS
+// Sums of n_0 A^2/chi^2 and n_0 (grad n)^2 over the local sites; L must be
+// the ghosted local vector. A free function (nvcc, device lambdas).
+static PetscErrorCode n0_relation_kokkos(DM da, Vec L, PetscReal chi,
+                                         double out[2]) {
+  PetscFunctionBeginUser;
+  PetscInt xs, ys, zs, xm, ym, zm;
+  PetscCall(DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm));
+  ConstNodeView u;
+  PetscCall(DMDAVecGetKokkosOffsetViewDOF(da, L, &u));
+  constexpr int Nphi = ModelAData::Nphi, NA = ModelAData::NA,
+                NV = ModelAData::NV, OA = ModelAData::OffsetA,
+                OV = ModelAData::OffsetV;
+  double sA = 0., sg = 0.;
+  Kokkos::parallel_reduce(
+      "N0Relation", SitePolicy({zs, ys, xs}, {zs + zm, ys + ym, xs + xm}),
+      KOKKOS_LAMBDA(PetscInt k, PetscInt j, PetscInt i, double &a, double &g) {
+        PetscScalar c[Nphi], xp[Nphi], yp[Nphi], zp[Nphi], A[NA], V[NV];
+        for (int l = 0; l < Nphi; l++) {
+          c[l] = u(k, j, i, l);
+          xp[l] = u(k, j, i + 1, l);
+          yp[l] = u(k, j + 1, i, l);
+          zp[l] = u(k + 1, j, i, l);
+        }
+        for (int l = 0; l < NA; l++) A[l] = u(k, j, i, OA + l);
+        for (int l = 0; l < NV; l++) V[l] = u(k, j, i, OV + l);
+        double na, ng;
+        n0_relation_site(c, A, V, xp, yp, zp, chi, na, ng);
+        a += na;
+        g += ng;
+      },
+      sA, sg);
+  Kokkos::fence();
+  PetscCall(DMDAVecRestoreKokkosOffsetViewDOF(da, L, &u));
+  out[0] = sA;
+  out[1] = sg;
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+#endif
+
 #ifdef SFGPU_CUFFT
 // GPU kernel: bin scale*|ft(k)|^2 of the half spectrum ft (device memory)
 // into the radial shells with atomic adds. A free function because nvcc
@@ -1770,4 +1859,44 @@ void Measurer::computeN0Stats(Vec *solution) {
     // probability density on [-1, 1]: bin width 2/nbins
     for (auto &x : n0hist) x *= nbins / (2. * nsites);
   }
+}
+
+// <n_0 A^2>/chi^2 and <n_0 (grad n)^2> (collective; results on rank 0).
+void Measurer::computeN0Relation(Vec *solution) {
+  DM &da = model->domain;
+  const PetscReal chi = model->data.acoefficients.chi;
+  Vec localU;
+  DMGetLocalVector(da, &localU);
+  ghost_exchange(da, *solution, localU);
+  double loc[2] = {0., 0.};
+#ifdef SFGPU_KOKKOS
+  if (is_kokkos_vec(*solution)) {
+    n0_relation_kokkos(da, localU, chi, loc);
+  } else
+#endif
+  {
+    PetscInt xs, ys, zs, xm, ym, zm;
+    DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm);
+    G_node ***fld;
+    DMDAVecGetArrayRead(da, localU, &fld);
+    for (PetscInt k = zs; k < zs + zm; k++) {
+      for (PetscInt j = ys; j < ys + ym; j++) {
+        for (PetscInt i = xs; i < xs + xm; i++) {
+          double na, ng;
+          n0_relation_site(fld[k][j][i].f, fld[k][j][i].A, fld[k][j][i].V,
+                           fld[k][j][i + 1].f, fld[k][j + 1][i].f,
+                           fld[k + 1][j][i].f, chi, na, ng);
+          loc[0] += na;
+          loc[1] += ng;
+        }
+      }
+    }
+    DMDAVecRestoreArrayRead(da, localU, &fld);
+  }
+  DMRestoreLocalVector(da, &localU);
+  double glob[2];
+  MPI_Reduce(loc, glob, 2, MPI_DOUBLE, MPI_SUM, 0, PETSC_COMM_WORLD);
+  const double nsites = static_cast<double>(N) * N * N;
+  n0relation[0] = glob[0] / nsites;
+  n0relation[1] = glob[1] / nsites;
 }

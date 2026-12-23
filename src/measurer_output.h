@@ -75,6 +75,7 @@ private:
   // n_0 moments and site histogram (see Measurer::computeN0Stats)
   std::unique_ptr<ntuple<1>> n0moments;
   std::unique_ptr<ntuple<1>> n0hist;
+  std::unique_ptr<ntuple<1>> n0relation;
 
   // Output
   std::unique_ptr<ntuple<2>> wallx;

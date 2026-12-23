@@ -243,6 +243,8 @@ public:
   // probability density (see computeN0Stats)
   std::vector<double> n0moments = std::vector<double>(4, 0.);
   std::vector<double> n0hist;
+  // <n_0 A^2>/chi^2 and <n_0 (grad n)^2> (see computeN0Relation)
+  std::vector<double> n0relation = std::vector<double>(2, 0.);
 
   // Spherically-averaged Fourier readout of the topological charge density
   // q(x) of the O(4) field (see computeTopChargeFourier in measurer.cxx).
@@ -471,6 +473,9 @@ public:
     if (ah.measure_nmoments || ah.n0_histogram_bins > 0) {
       computeN0Stats(solution);
     }
+    if (ah.measure_n0relation) {
+      computeN0Relation(solution);
+    }
 
     // Take the FFT and other steps based on the data collected
     if (rank == 0) {
@@ -521,6 +526,7 @@ private:
   void computeTopChargeFourier(Vec *solution);
   void computeFieldSpectra(Vec *solution);
   void computeN0Stats(Vec *solution);
+  void computeN0Relation(Vec *solution);
   void setupFieldBins();
 
   // Temporary host buffer for one half-spectrum (rank 0, used by

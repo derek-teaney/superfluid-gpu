@@ -139,6 +139,15 @@ struct ModelAHandlerData {
   // probability density (dataset n0hist). n_0 is the component along H.
   bool measure_nmoments = false;
   int n0_histogram_bins = 0;
+  // With measure_n0relation, per measurement the volume averages
+  // <n_0 A^2>/chi^2 and <n_0 (grad n)^2> (dataset n0relation), the two
+  // non-linear terms of
+  //   d^2<n_0>/dt^2 = omega_p^2 (1 - <n_0^2>) - <n_0 [A^2/chi^2 - v^2 (grad n)^2]>.
+  // A_a = rho_ab n_b, so A^2/chi^2 = |dn/dt|^2 of the ideal (Josephson)
+  // rotation; it is computed by applying the code's own rotation by the local
+  // charges to n (central difference in the angle), so the convention is the
+  // one of the stepper. (grad n)^2 uses forward differences on the three axes.
+  bool measure_n0relation = false;
 
   // Coarsening: at time_start_coarsening, duplicate the solution and apply
   // pure diffusion for a diffusion time timesteps_coarsening * dt (with
@@ -178,6 +187,8 @@ struct ModelAHandlerData {
     compute_energy = params.value("compute_energy", compute_energy);
     measure_nmoments = params.value("measure_nmoments", measure_nmoments);
     n0_histogram_bins = params.value("n0_histogram_bins", n0_histogram_bins);
+    measure_n0relation =
+        params.value("measure_n0relation", measure_n0relation);
     if (n0_histogram_bins < 0) {
       throw std::runtime_error("n0_histogram_bins must be >= 0");
     }
@@ -237,6 +248,8 @@ struct ModelAHandlerData {
                 (measure_nmoments ? "true" : "false"));
     PetscPrintf(PETSC_COMM_WORLD, "n0_histogram_bins = %d\n",
                 n0_histogram_bins);
+    PetscPrintf(PETSC_COMM_WORLD, "measure_n0relation = %s\n",
+                (measure_n0relation ? "true" : "false"));
 
     std::string starts;
     for (const double t_s : time_start_coarsening) {
