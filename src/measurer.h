@@ -2,6 +2,7 @@
 #define MEASURER
 
 #include "ModelA.h"
+#include "ShellBins.h"
 #include "nvector.h"
 #include <array>
 #include <complex>
@@ -283,11 +284,9 @@ public:
   std::vector<double> kick_XT;  // (2 Nflow) x nb: the same for each flowed u
   std::vector<double> kick_Z;   // Nflow: <u.u> of the flowed unit field
 
-  // Precomputed per-mode bin index, weight, and |k| for the half-spectrum
-  // (size N*N*(N/2+1), built once in the constructor).
-  std::vector<int> field_bin_map;
-  std::vector<double> field_weight;
-  std::vector<double> field_kmag;
+  // Radial bins of the field spectra and the kick correlations, computed
+  // per mode on the fly from a one-byte table indexed by |n|^2 (ShellBins.h)
+  ShellBinTable field_bins;
 
   // First dimension is NObs, last is spatial index x=0...N
   nvector<PetscScalar, 2> wallX;
@@ -409,51 +408,15 @@ public:
       field_ReC.assign(NFieldBins, 0.0);
       field_PVV.assign(NFieldBins, 0.0);
 
-      // Precompute the bin index and weight for every mode in the half-spectrum.
-      // This avoids a binary search per mode inside the binning loop.
-      const int nxh = N / 2 + 1;
-      const size_t nhalf = static_cast<size_t>(N) * N * nxh;
-      field_bin_map.resize(nhalf);
-      field_weight.resize(nhalf);
-      field_kmag.resize(nhalf);
-      const int half = N / 2;
-      for (int kz = 0; kz < N; kz++) {
-        const int mz = (kz <= half) ? kz : kz - N;
-        for (int ky = 0; ky < N; ky++) {
-          const int my = (ky <= half) ? ky : ky - N;
-          for (int kx = 0; kx < nxh; kx++) {
-            const size_t idx =
-                (static_cast<size_t>(kz) * N + ky) * nxh + kx;
-            const double km =
-                kf * sqrt(static_cast<double>(kx * kx + my * my + mz * mz));
-            field_kmag[idx] = km;
-            // Binary search for bin
-            int b = -1;
-            if (km >= field_bin_edges[0] && km < field_bin_edges[NFieldBins]) {
-              int lo = 0, hi = NFieldBins;
-              while (hi - lo > 1) {
-                int mid = (lo + hi) / 2;
-                if (km >= field_bin_edges[mid]) lo = mid; else hi = mid;
-              }
-              b = lo;
-            }
-            field_bin_map[idx] = b;
-            field_weight[idx] = (kx > 0 && kx < half) ? 2.0 : 1.0;
-          }
-        }
+      // Bin table, mode count and mean |k| per bin (time-independent); the
+      // edges above are kept for the output, the table uses the same edges in
+      // units of kf (identical bins: tests/shellbins_check.cxx)
+      field_bins = ShellBinTable(N);
+      if (field_bins.nbins() != NFieldBins) {
+        throw std::runtime_error("Measurer: ShellBinTable and the field bin "
+                                 "edges disagree on the number of bins");
       }
-      // Precompute per-bin Nshell and mean |k| (these are time-independent)
-      for (size_t idx = 0; idx < nhalf; idx++) {
-        const int b = field_bin_map[idx];
-        if (b >= 0) {
-          field_Nshell[b] += field_weight[idx];
-          field_kbins[b] += field_weight[idx] * field_kmag[idx];
-        }
-      }
-      for (int b = 0; b < NFieldBins; b++) {
-        if (field_Nshell[b] > 0.0)
-          field_kbins[b] /= field_Nshell[b];
-      }
+      field_bins.shells(kf, field_Nshell, field_kbins);
     }
     // The 3D FFT machinery is set up on first use (setupSpectra / setupFieldBins)
   }
@@ -463,8 +426,6 @@ public:
     freeChargeKick();
 #ifdef SFGPU_CUFFT
     if (d_field_ft_buf) cudaFree(d_field_ft_buf);
-    if (d_field_bin_map) cudaFree(d_field_bin_map);
-    if (d_field_weight) cudaFree(d_field_weight);
 #endif
     VecScatterDestroy(&toZero);
     VecDestroy(&qseq);
@@ -563,9 +524,6 @@ private:
   std::vector<std::complex<double>> field_ft_buf;
 #ifdef SFGPU_CUFFT
   cufftDoubleComplex *d_field_ft_buf = nullptr;
-  // field_bin_map and field_weight on the device, uploaded once
-  int *d_field_bin_map = nullptr;
-  double *d_field_weight = nullptr;
 #endif
   // Gather qglob to rank 0 in natural ordering; returns the vector holding
   // all of q on rank 0 (qglob itself with one rank). Collective.
@@ -606,7 +564,6 @@ private:
   double *d_kick_u = nullptr;
   double *d_kick_T = nullptr;
 #endif
-  void ensureDeviceBinMap();
   void kickGatherComponent(Vec *solution, PetscInt c, double *dst);
   void freeChargeKick();
 

@@ -1003,18 +1003,18 @@ void Measurer::setupFieldBins() {
 
 // -----------------------------------------------------------------------
 // Host binning: accumulate |pi|^2, |A|^2, Re[pi*conj(A)] using precomputed
-// bin_map and weight arrays.  Im[pi*conj(A)] is exactly zero for real fields
+// ShellBins (bin and weight of a mode on the fly).  Im[pi*conj(A)] is exactly zero for real fields
 // (Hermitian symmetry) and is not stored.
 // -----------------------------------------------------------------------
 static void field_binning_host(const std::complex<double> *ft_pi,
                                const std::complex<double> *ft_A,
                                size_t nmodes, double scale,
-                               const int *bin_map, const double *weight,
+                               const ShellBins sb,
                                double *Ppipi, double *PAA, double *ReC) {
   for (size_t idx = 0; idx < nmodes; idx++) {
-    const int b = bin_map[idx];
+    const int b = sb.bin(idx);
     if (b < 0) continue;
-    const double w = weight[idx] * scale;
+    const double w = sb.weight(idx) * scale;
     Ppipi[b] += w * std::norm(ft_pi[idx]);
     PAA[b]   += w * std::norm(ft_A[idx]);
     const std::complex<double> c = ft_pi[idx] * std::conj(ft_A[idx]);
@@ -1025,12 +1025,11 @@ static void field_binning_host(const std::complex<double> *ft_pi,
 // Host binning of one spectrum: P += scale * weight * |ft|^2 per bin
 static void field_binning_single_host(const std::complex<double> *ft,
                                       size_t nmodes, double scale,
-                                      const int *bin_map,
-                                      const double *weight, double *P) {
+                                      const ShellBins sb, double *P) {
   for (size_t idx = 0; idx < nmodes; idx++) {
-    const int b = bin_map[idx];
+    const int b = sb.bin(idx);
     if (b < 0) continue;
-    P[b] += weight[idx] * scale * std::norm(ft[idx]);
+    P[b] += sb.weight(idx) * scale * std::norm(ft[idx]);
   }
 }
 
@@ -1041,16 +1040,16 @@ static void field_binning_single_host(const std::complex<double> *ft,
 static void field_binning_kokkos(const cufftDoubleComplex *ft_pi,
                                  const cufftDoubleComplex *ft_A,
                                  size_t nmodes, double scale,
-                                 const int *bin_map_d, const double *weight_d,
+                                 const ShellBins sb,
                                  const Kokkos::View<double *> &Ppipi,
                                  const Kokkos::View<double *> &PAA,
                                  const Kokkos::View<double *> &ReC) {
   Kokkos::parallel_for(
       "FieldBinning", static_cast<int>(nmodes),
       KOKKOS_LAMBDA(int idx) {
-        const int b = bin_map_d[idx];
+        const int b = sb.bin(static_cast<size_t>(idx));
         if (b < 0) return;
-        const double w = weight_d[idx] * scale;
+        const double w = sb.weight(static_cast<size_t>(idx)) * scale;
         const cufftDoubleComplex zp = ft_pi[idx];
         const cufftDoubleComplex za = ft_A[idx];
         Kokkos::atomic_add(&Ppipi(b), w * (zp.x * zp.x + zp.y * zp.y));
@@ -1063,16 +1062,15 @@ static void field_binning_kokkos(const cufftDoubleComplex *ft_pi,
 // GPU binning of one spectrum: P += scale * weight * |ft|^2 per bin
 static void field_binning_single_kokkos(const cufftDoubleComplex *ft,
                                         size_t nmodes, double scale,
-                                        const int *bin_map_d,
-                                        const double *weight_d,
+                                        const ShellBins sb,
                                         const Kokkos::View<double *> &P) {
   Kokkos::parallel_for(
       "FieldBinningSingle", static_cast<int>(nmodes),
       KOKKOS_LAMBDA(int idx) {
-        const int b = bin_map_d[idx];
+        const int b = sb.bin(static_cast<size_t>(idx));
         if (b < 0) return;
         const cufftDoubleComplex z = ft[idx];
-        Kokkos::atomic_add(&P(b), weight_d[idx] * scale * (z.x * z.x + z.y * z.y));
+        Kokkos::atomic_add(&P(b), sb.weight(static_cast<size_t>(idx)) * scale * (z.x * z.x + z.y * z.y));
       });
   Kokkos::fence();
 }
@@ -1310,21 +1308,6 @@ void Measurer::computeFieldSpectra(Vec *solution) {
       if (PetscMemTypeDevice(mtype)) {
         Kokkos::fence();
         const cufftDoubleComplex *ft_A = fftw3d->execute_device(qdata);
-        // Precomputed bin map and weight on the device, uploaded once
-        if (!d_field_bin_map) {
-          if (cudaMalloc(&d_field_bin_map, nmodes * sizeof(int)) !=
-                  cudaSuccess ||
-              cudaMalloc(&d_field_weight, nmodes * sizeof(double)) !=
-                  cudaSuccess) {
-            throw std::runtime_error(
-                "computeFieldSpectra: cudaMalloc of the bin map failed");
-          }
-          cudaMemcpy(d_field_bin_map, field_bin_map.data(),
-                     nmodes * sizeof(int), cudaMemcpyHostToDevice);
-          cudaMemcpy(d_field_weight, field_weight.data(),
-                     nmodes * sizeof(double), cudaMemcpyHostToDevice);
-        }
-
         Kokkos::View<double *> Ppipi_d("Ppipi", nb);
         Kokkos::View<double *> PAA_d("PAA", nb);
         Kokkos::View<double *> ReC_d("ReC", nb);
@@ -1343,8 +1326,7 @@ void Measurer::computeFieldSpectra(Vec *solution) {
         }
 
         field_binning_kokkos(d_field_ft_buf, ft_A, nmodes, scale,
-                             d_field_bin_map, d_field_weight, Ppipi_d, PAA_d,
-                             ReC_d);
+                             field_bins.device(), Ppipi_d, PAA_d, ReC_d);
 
         auto Ppipi_h2 =
             Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Ppipi_d);
@@ -1363,9 +1345,8 @@ void Measurer::computeFieldSpectra(Vec *solution) {
         (void)mtype;
         const std::complex<double> *ft_A = fftw3d->execute_host(qdata);
         field_binning_host(field_ft_buf.data(), ft_A, nmodes, scale,
-                           field_bin_map.data(), field_weight.data(),
-                           field_Pphi.data(), field_PAA.data(),
-                           field_ReC.data());
+                           field_bins.host(), field_Pphi.data(),
+                           field_PAA.data(), field_ReC.data());
       }
       VecRestoreArrayReadAndMemType(qfull, &qdata);
     }
@@ -1386,8 +1367,8 @@ void Measurer::computeFieldSpectra(Vec *solution) {
           auto PVV_h = Kokkos::create_mirror_view(PVV_d);
           for (int b = 0; b < nb; b++) PVV_h(b) = field_PVV[b];
           Kokkos::deep_copy(PVV_d, PVV_h);
-          field_binning_single_kokkos(ft_V, nmodes, scale, d_field_bin_map,
-                                      d_field_weight, PVV_d);
+          field_binning_single_kokkos(ft_V, nmodes, scale,
+                                      field_bins.device(), PVV_d);
           Kokkos::deep_copy(PVV_h, PVV_d);
           for (int b = 0; b < nb; b++) field_PVV[b] = PVV_h(b);
         } else
@@ -1395,8 +1376,8 @@ void Measurer::computeFieldSpectra(Vec *solution) {
         {
           (void)mtype;
           const std::complex<double> *ft_V = fftw3d->execute_host(qdata);
-          field_binning_single_host(ft_V, nmodes, scale, field_bin_map.data(),
-                                    field_weight.data(), field_PVV.data());
+          field_binning_single_host(ft_V, nmodes, scale, field_bins.host(),
+                                    field_PVV.data());
         }
         VecRestoreArrayReadAndMemType(qfull, &qdata);
       }
@@ -1913,16 +1894,15 @@ using KickRange = Kokkos::RangePolicy<Kokkos::IndexType<size_t>>;
 // out(b) += scale * weight * Re[f(k) g(k)*] over the half spectrum
 static void kick_corr_kokkos(const cufftDoubleComplex *f,
                              const cufftDoubleComplex *g, size_t nmodes,
-                             double scale, const int *bin_map_d,
-                             const double *weight_d,
+                             double scale, const ShellBins sb,
                              const Kokkos::View<double *> &out) {
   Kokkos::parallel_for(
       "KickCorr", KickRange(0, nmodes), KOKKOS_LAMBDA(size_t idx) {
-        const int b = bin_map_d[idx];
+        const int b = sb.bin(idx);
         if (b < 0) return;
         const cufftDoubleComplex zf = f[idx];
         const cufftDoubleComplex zg = g[idx];
-        Kokkos::atomic_add(&out(b), weight_d[idx] * scale *
+        Kokkos::atomic_add(&out(b), sb.weight(idx) * scale *
                                         (zf.x * zg.x + zf.y * zg.y));
       });
   Kokkos::fence();
@@ -2012,21 +1992,6 @@ static void kick_twist_kokkos(const double *u, double *T, size_t N, int c) {
   Kokkos::fence();
 }
 #endif
-
-void Measurer::ensureDeviceBinMap() {
-#ifdef SFGPU_CUFFT
-  if (d_field_bin_map) return;
-  const size_t nmodes = fftw3d->size_out();
-  if (cudaMalloc(&d_field_bin_map, nmodes * sizeof(int)) != cudaSuccess ||
-      cudaMalloc(&d_field_weight, nmodes * sizeof(double)) != cudaSuccess) {
-    throw std::runtime_error("charge kick: cudaMalloc of the bin map failed");
-  }
-  cudaMemcpy(d_field_bin_map, field_bin_map.data(), nmodes * sizeof(int),
-             cudaMemcpyHostToDevice);
-  cudaMemcpy(d_field_weight, field_weight.data(), nmodes * sizeof(double),
-             cudaMemcpyHostToDevice);
-#endif
-}
 
 // Component c of the solution to rank 0 in natural ordering, copied into
 // the device buffer dst (rank 0 only). Collective.
@@ -2178,7 +2143,6 @@ void Measurer::setupChargeKick(Vec *solution, double eps) {
   const size_t ntot = static_cast<size_t>(N) * N * N;
   const size_t nmodes = (rank == 0) ? fftw3d->size_out() : 0;
   if (rank == 0) {
-    ensureDeviceBinMap();
     bool ok = cudaMalloc(&d_kick_eta, 6 * nmodes * sizeof(cufftDoubleComplex)) ==
                   cudaSuccess &&
               cudaMalloc(&d_kick_T, ntot * sizeof(double)) == cudaSuccess;
@@ -2204,7 +2168,7 @@ void Measurer::setupChargeKick(Vec *solution, double eps) {
 
       Kokkos::View<double *> out("kickN", nb);
       kick_corr_kokkos(d_kick_eta + c * nmodes, d_kick_eta + c * nmodes,
-                       nmodes, scale, d_field_bin_map, d_field_weight, out);
+                       nmodes, scale, field_bins.device(), out);
       auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), out);
       for (int b = 0; b < nb; b++) kick_N[(c < 3 ? 0 : 1) * nb + b] += h(b);
     }
@@ -2238,7 +2202,7 @@ void Measurer::measure_charge_kick(Vec *solution) {
                        std::vector<double> &out, size_t row) {
     Kokkos::View<double *> v("kickX", nb);
     kick_corr_kokkos(f, d_kick_eta + c * nmodes, nmodes, scale,
-                     d_field_bin_map, d_field_weight, v);
+                     field_bins.device(), v);
     auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), v);
     for (int b = 0; b < nb; b++) out[row * nb + b] += h(b);
   };
