@@ -1,6 +1,7 @@
 # Create your small core library
 add_library(modelg
     measurer.cxx
+    Transform3D.cxx
     measurer_output.cxx
     Stepper.cxx
     NoiseGenerator.cxx

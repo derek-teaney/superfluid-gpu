@@ -77,6 +77,8 @@ public:
     const int exact_n2[] = {1, 2, 3, 4, 5, 6, 8, 9, 10};
     edges_.push_back(0.5);
     for (int n2 : exact_n2) edges_.push_back(std::sqrt(n2 + 0.5));
+
+    // Log part: multiply by ratio up to the Nyquist edge
     double edge = edges_.back() * ratio;
     while (edge < kNyq) {
       edges_.push_back(edge);
@@ -90,17 +92,20 @@ public:
       const double prev = edges_[edges_.size() - 2];
       if (last / prev < std::sqrt(ratio)) edges_.erase(edges_.end() - 2);
     }
+
+    // Number of bins
     nbins_ = static_cast<int>(edges_.size()) - 1;
 
     // One byte per s = |m|^2 < (N/2)^2: compare s with the squared edges
     const long smax = static_cast<long>(N / 2) * (N / 2);
     table_.assign(smax, -1);
+
+    // Walk up in s, advancing the bin when s passes the next squared edge
     int b = -1;
     for (long s = 0; s < smax; s++) {
       while (b + 1 <= nbins_ - 1 && s >= edges_[b + 1] * edges_[b + 1]) b++;
       table_[s] = (s >= edges_[0] * edges_[0]) ? static_cast<std::int8_t>(b) : -1;
     }
-
   }
 
   int nbins() const { return nbins_; }
@@ -116,6 +121,8 @@ public:
   // Kokkos is initialised)
   ShellBins device() const {
     if (dev_.data() == nullptr) {
+
+      // Allocate on the device, fill a host mirror, copy
       dev_ = Kokkos::View<std::int8_t *>("bin_of_s", table_.size());
       auto h = Kokkos::create_mirror_view(dev_);
       for (std::size_t s = 0; s < table_.size(); s++) h(s) = table_[s];
@@ -132,6 +139,8 @@ public:
     const ShellBins sb = host();
     Nshell.assign(nbins_, 0.0);
     kmean.assign(nbins_, 0.0);
+
+    // Weighted mode count and |k| sum per bin
     const int half = N_ / 2;
     for (int kz = 0; kz < N_; kz++) {
       const int mz = (kz <= half) ? kz : kz - N_;
@@ -147,6 +156,8 @@ public:
         }
       }
     }
+
+    // Mean |k| per bin
     for (int b = 0; b < nbins_; b++)
       if (Nshell[b] > 0.0) kmean[b] /= Nshell[b];
   }

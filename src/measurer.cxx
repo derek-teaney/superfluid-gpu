@@ -1,6 +1,7 @@
 // First: PETSc requires its Kokkos headers before any other PETSc header
 #include "KokkosTypes.h"
 #include "measurer.h"
+#include "O4Charges.h"
 #include "O4AlgebraHelper.h"
 #include "Profiling.h"
 #include "nvector.h"
@@ -836,27 +837,8 @@ static void radial_binning_host(const std::complex<double> *ft, int Nlat,
 
 PetscErrorCode Measurer::setupSpectra() {
   PetscFunctionBeginUser;
-  if (da1) {
-    PetscFunctionReturn(PETSC_SUCCESS);
-  }
-  // A 1-dof DMDA with the same layout as the domain, and the same vector
-  // type (Kokkos vectors stay on the device)
-  DM &da = model->domain;
-  VecType vtype;
-  PetscCall(DMDACreateCompatibleDMDA(da, 1, &da1));
-  PetscCall(DMGetVecType(da, &vtype));
-  PetscCall(DMSetVecType(da1, vtype));
-  PetscCall(DMCreateGlobalVector(da1, &qglob));
-
-  PetscMPIInt size, rank;
-  PetscCallMPI(MPI_Comm_size(PETSC_COMM_WORLD, &size));
-  PetscCallMPI(MPI_Comm_rank(PETSC_COMM_WORLD, &rank));
-  if (size > 1) {
-    PetscCall(DMDACreateNaturalVector(da1, &qnat));
-    PetscCall(VecScatterCreateToZero(qnat, &toZero, &qseq));
-  }
-  if (rank == 0) {
-    fftw3d = std::make_unique<measurer_fft_3d>(N, N, N);
+  if (!xf) {
+    xf = std::make_unique<Transform3D>(model->domain, N);
   }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -864,42 +846,25 @@ PetscErrorCode Measurer::setupSpectra() {
 PetscErrorCode Measurer::radialSpectrum(double *Sk, double *Nshell,
                                         std::complex<double> *zero) {
   PetscFunctionBeginUser;
-  // Bring q to rank 0 in natural ordering, idx = i + N*j + N*N*k. With one
-  // rank the global ordering of the DMDA already is the natural one.
-  Vec qfull = qglob;
-  if (toZero) {
-    PetscCall(DMDAGlobalToNaturalBegin(da1, qglob, INSERT_VALUES, qnat));
-    PetscCall(DMDAGlobalToNaturalEnd(da1, qglob, INSERT_VALUES, qnat));
-    PetscCall(
-        VecScatterBegin(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD));
-    PetscCall(
-        VecScatterEnd(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD));
-    qfull = qseq;
-  }
-  PetscMPIInt rank;
-  PetscCallMPI(MPI_Comm_rank(PETSC_COMM_WORLD, &rank));
-  if (rank != 0) {
+  // Gather q to rank 0 and transform it there
+  const Transform3D::Spectrum ft = xf->forward();
+  if (!xf->root()) {
     PetscFunctionReturn(PETSC_SUCCESS);
   }
 
   // S(k) = <|q(k)|^2> per shell with q(k) = (1/N^3) \sum_x e^{-ikx} q(x)
   const int nbins = NtopchargeBins;
-  const double ntot = static_cast<double>(fftw3d->size_in());
+  const double ntot = static_cast<double>(xf->nsites());
   const double scale = 1.0 / (ntot * ntot);
   std::fill(Sk, Sk + nbins, 0.0);
   std::fill(Nshell, Nshell + nbins, 0.0);
 
-  const PetscScalar *q;
-  PetscMemType mtype;
-  PetscCall(VecGetArrayReadAndMemType(qfull, &q, &mtype));
 #ifdef SFGPU_CUFFT
-  if (PetscMemTypeDevice(mtype)) {
-    // FFT and binning on the device; only the shells come back to the host
-    Kokkos::fence();
-    const cufftDoubleComplex *ft = fftw3d->execute_device(q);
+  if (ft.on_device()) {
+    // Binning on the device; only the shells come back to the host
     Kokkos::View<double *> Sk_dev("Sk", nbins);
     Kokkos::View<double *> Ns_dev("Nshell", nbins);
-    radial_binning_kokkos(ft, N, nbins, scale, Sk_dev, Ns_dev);
+    radial_binning_kokkos(ft.dev, N, nbins, scale, Sk_dev, Ns_dev);
     auto Sk_host =
         Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Sk_dev);
     auto Ns_host =
@@ -909,17 +874,14 @@ PetscErrorCode Measurer::radialSpectrum(double *Sk, double *Nshell,
       Nshell[m] = Ns_host(m);
     }
     cufftDoubleComplex z0;
-    cudaMemcpy(&z0, ft, sizeof(z0), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&z0, ft.dev, sizeof(z0), cudaMemcpyDeviceToHost);
     *zero = std::complex<double>(z0.x, z0.y) / ntot;
   } else
 #endif
   {
-    (void)mtype;
-    const std::complex<double> *ft = fftw3d->execute_host(q);
-    radial_binning_host(ft, N, nbins, scale, Sk, Nshell);
-    *zero = ft[0] / ntot;
+    radial_binning_host(ft.host, N, nbins, scale, Sk, Nshell);
+    *zero = ft.host[0] / ntot;
   }
-  PetscCall(VecRestoreArrayReadAndMemType(qfull, &q));
 
   for (int m = 0; m < nbins; m++) {
     if (Nshell[m] > 0.0) {
@@ -931,6 +893,8 @@ PetscErrorCode Measurer::radialSpectrum(double *Sk, double *Nshell,
 
 void Measurer::computeTopChargeFourier(Vec *solution) {
   setupSpectra();
+  DM da1 = xf->dm1();
+  Vec qglob = xf->scratch();
 
   DM &da = model->domain;
   Vec localU;
@@ -984,22 +948,10 @@ void Measurer::computeTopChargeFourier(Vec *solution) {
 // Hybrid exact/log binning for the field spectra
 // -----------------------------------------------------------------------
 
-// Allocate the FFT buffer for the field spectra (bin edges are set up in the
-// constructor).  Called on first use so that the 3D FFT plan exists.
-void Measurer::setupFieldBins() {
-  if (!field_ft_buf.empty()) return; // already done
-  setupSpectra();
-
-  PetscMPIInt rank;
-  MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
-  if (rank == 0) {
-    field_ft_buf.resize(fftw3d->size_out());
-#ifdef SFGPU_CUFFT
-    cudaMalloc(&d_field_ft_buf,
-               fftw3d->size_out() * sizeof(cufftDoubleComplex));
-#endif
-  }
-}
+// The FFT machinery for the field spectra (bin edges and table are set up in
+// the constructor); the buffer that keeps phi_a(k) is allocated after the
+// first transform, in the same memory
+void Measurer::setupFieldBins() { setupSpectra(); }
 
 // -----------------------------------------------------------------------
 // Host binning: accumulate |pi|^2, |A|^2, Re[pi*conj(A)] using precomputed
@@ -1112,22 +1064,11 @@ static PetscErrorCode Avec_component_local_kokkos(DM da, Vec U, PetscInt a,
         } else {
           n[0] = 1.0; n[1] = 0.0; n[2] = 0.0; n[3] = 0.0;
         }
-        // rho stored as A[3],V[3] at offsets oA..oA+5; dualize_rho swaps
-        // the two halves
-        const PetscInt o1 = oA + (dual ? 3 : 0), o2 = oA + (dual ? 0 : 3);
-        const double r0 = u(k, j, i, o1 + 0);
-        const double r1 = u(k, j, i, o1 + 1);
-        const double r2 = u(k, j, i, o1 + 2);
-        const double r3 = u(k, j, i, o2 + 0);
-        const double r4 = u(k, j, i, o2 + 1);
-        const double r5 = u(k, j, i, o2 + 2);
-        double result;
-        switch (a) {
-        case 0: result = -(n[1]*r0) - n[2]*r1 - n[3]*r2;  break;
-        case 1: result = n[0]*r0 + n[3]*r4 - n[2]*r5;     break;
-        case 2: result = n[0]*r1 - n[3]*r3 + n[1]*r5;     break;
-        default: result = n[0]*r2 + n[2]*r3 - n[1]*r4;    break;
-        }
+        // The six stored charges, dualized for V
+        double r[6], rd[6];
+        for (int l = 0; l < 6; l++) r[l] = u(k, j, i, oA + l);
+        if (dual) O4Charges::dualize_rho(r, rd);
+        const double result = O4Charges::contract_rho(n, dual ? rd : r, a);
         qv(k, j, i) = result;
       });
   Kokkos::fence();
@@ -1155,8 +1096,6 @@ static void rotated_charge_component(DM da, Vec U, PetscInt a, bool dual,
   DMDAVecGetArrayDOFRead(da, U, &u);
   PetscScalar ***qa;
   DMDAVecGetArray(da1, q, &qa);
-  const PetscInt o1 = ModelAData::OffsetA + (dual ? 3 : 0);
-  const PetscInt o2 = ModelAData::OffsetA + (dual ? 0 : 3);
   for (PetscInt k = zs; k < zs + zm; k++) {
     for (PetscInt j = ys; j < ys + ym; j++) {
       for (PetscInt i = xs; i < xs + xm; i++) {
@@ -1173,36 +1112,17 @@ static void rotated_charge_component(DM da, Vec U, PetscInt a, bool dual,
         } else {
           n[0] = 1.0; n[1] = 0.0; n[2] = 0.0; n[3] = 0.0;
         }
-        const double r0 = u[k][j][i][o1 + 0];
-        const double r1 = u[k][j][i][o1 + 1];
-        const double r2 = u[k][j][i][o1 + 2];
-        const double r3 = u[k][j][i][o2 + 0];
-        const double r4 = u[k][j][i][o2 + 1];
-        const double r5 = u[k][j][i][o2 + 2];
-        double result;
-        switch (a) {
-        case 0: result = -(n[1]*r0) - n[2]*r1 - n[3]*r2;  break;
-        case 1: result = n[0]*r0 + n[3]*r4 - n[2]*r5;     break;
-        case 2: result = n[0]*r1 - n[3]*r3 + n[1]*r5;     break;
-        default: result = n[0]*r2 + n[2]*r3 - n[1]*r4;    break;
-        }
+        // The six stored charges, dualized for V
+        double r[6], rd[6];
+        for (int l = 0; l < 6; l++) r[l] = u[k][j][i][ModelAData::OffsetA + l];
+        if (dual) O4Charges::dualize_rho(r, rd);
+        const double result = O4Charges::contract_rho(n, dual ? rd : r, a);
         qa[k][j][i] = result;
       }
     }
   }
   DMDAVecRestoreArray(da1, q, &qa);
   DMDAVecRestoreArrayDOFRead(da, U, &u);
-}
-
-Vec Measurer::gatherQToZero() {
-  if (!toZero) {
-    return qglob;
-  }
-  DMDAGlobalToNaturalBegin(da1, qglob, INSERT_VALUES, qnat);
-  DMDAGlobalToNaturalEnd(da1, qglob, INSERT_VALUES, qnat);
-  VecScatterBegin(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD);
-  VecScatterEnd(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD);
-  return qseq;
 }
 
 // -----------------------------------------------------------------------
@@ -1212,10 +1132,14 @@ Vec Measurer::gatherQToZero() {
 // A_a(x) = contract_rho(n(x), rho(x))[a] with n(x) = phi(x)/|phi(x)|,
 // matching the local decomposition in computeSliceAveragePhase.
 // -----------------------------------------------------------------------
+static void get_field_component(DM da, Vec U, PetscInt c, DM da1, Vec q);
+
 void Measurer::computeFieldSpectra(Vec *solution) {
   setupFieldBins();
 
   DM &da = model->domain;
+  DM da1 = xf->dm1();
+  Vec qglob = xf->scratch();
 
   // 1. Zero accumulators (kbins and Nshell are time-independent, set in ctor)
   const int nb = NFieldBins;
@@ -1226,168 +1150,87 @@ void Measurer::computeFieldSpectra(Vec *solution) {
 
   const double ntot = static_cast<double>(N) * N * N;
   const double scale = 1.0 / (ntot * ntot);
-  // fftw3d exists on rank 0 only
-  const size_t nmodes = fftw3d ? fftw3d->size_out() : 0;
+  const size_t nmodes = xf->nmodes();  // 0 except on rank 0
+  const bool root = xf->root();
+  const bool vector = model->data.ahandler.vector_spectra;
 
-  PetscMPIInt rank;
-  MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
+#ifdef SFGPU_CUFFT
+  // Accumulators on the device, used if the spectra are there
+  Kokkos::View<double *> Ppipi_d("Ppipi", nb), PAA_d("PAA", nb),
+      ReC_d("ReC", nb), PVV_d("PVV", nb);
+  bool on_device = false;
+#endif
 
   // 2. Loop over components a = 0..Nphi-1
   for (int a = 0; a < ModelAData::Nphi; a++) {
 
-    // --- Copy phi_a(x) into qglob ---
-#ifdef SFGPU_KOKKOS
-    if (is_kokkos_vec(*solution)) {
-      field_component_kokkos(da, *solution, a, da1, qglob);
-    } else
-#endif
-    {
-      PetscInt xs, ys, zs, xm, ym, zm;
-      DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm);
-      PetscScalar ****u;
-      DMDAVecGetArrayDOFRead(da, *solution, &u);
-      PetscScalar ***q;
-      DMDAVecGetArray(da1, qglob, &q);
-      for (PetscInt k = zs; k < zs + zm; k++) {
-        for (PetscInt j = ys; j < ys + ym; j++) {
-          for (PetscInt i = xs; i < xs + xm; i++) {
-            q[k][j][i] = u[k][j][i][a];
-          }
-        }
+    // --- phi_a(k): transform and keep ---
+    get_field_component(da, *solution, a, da1, qglob);
+    Transform3D::Spectrum ft = xf->forward();
+    if (root) {
+      if (!field_keep.host && !field_keep.on_device()) {
+        field_keep = xf->alloc(1);
       }
-      DMDAVecRestoreArray(da1, qglob, &q);
-      DMDAVecRestoreArrayDOFRead(da, *solution, &u);
+      xf->keep(field_keep);
     }
 
-    // --- Gather phi_a to rank 0 and FFT; save result in buffer ---
-    Vec qfull = qglob;
-    if (toZero) {
-      DMDAGlobalToNaturalBegin(da1, qglob, INSERT_VALUES, qnat);
-      DMDAGlobalToNaturalEnd(da1, qglob, INSERT_VALUES, qnat);
-      VecScatterBegin(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD);
-      VecScatterEnd(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD);
-      qfull = qseq;
-    }
-    if (rank == 0) {
-      const PetscScalar *qdata;
-      PetscMemType mtype;
-      VecGetArrayReadAndMemType(qfull, &qdata, &mtype);
-#ifdef SFGPU_CUFFT
-      if (PetscMemTypeDevice(mtype)) {
-        Kokkos::fence();
-        const cufftDoubleComplex *ft = fftw3d->execute_device(qdata);
-        cudaMemcpy(d_field_ft_buf, ft, nmodes * sizeof(cufftDoubleComplex),
-                   cudaMemcpyDeviceToDevice);
-      } else
-#endif
-      {
-        (void)mtype;
-        const std::complex<double> *ft = fftw3d->execute_host(qdata);
-        std::copy(ft, ft + nmodes, field_ft_buf.begin());
-      }
-      VecRestoreArrayReadAndMemType(qfull, &qdata);
-    }
-
-    // --- Build A_a(x) = contract_rho(n(x), rho(x))[a] with local n(x) ---
+    // --- A_a(k) with the local n(x), binned with phi_a(k) ---
     rotated_charge_component(da, *solution, a, false, da1, qglob);
-
-    // --- Gather A_a to rank 0, FFT, and bin ---
-    qfull = qglob;
-    if (toZero) {
-      DMDAGlobalToNaturalBegin(da1, qglob, INSERT_VALUES, qnat);
-      DMDAGlobalToNaturalEnd(da1, qglob, INSERT_VALUES, qnat);
-      VecScatterBegin(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD);
-      VecScatterEnd(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD);
-      qfull = qseq;
-    }
-    if (rank == 0) {
-      const PetscScalar *qdata;
-      PetscMemType mtype;
-      VecGetArrayReadAndMemType(qfull, &qdata, &mtype);
+    ft = xf->forward();
+    if (root) {
 #ifdef SFGPU_CUFFT
-      if (PetscMemTypeDevice(mtype)) {
-        Kokkos::fence();
-        const cufftDoubleComplex *ft_A = fftw3d->execute_device(qdata);
-        Kokkos::View<double *> Ppipi_d("Ppipi", nb);
-        Kokkos::View<double *> PAA_d("PAA", nb);
-        Kokkos::View<double *> ReC_d("ReC", nb);
-        if (a > 0) {
-          auto Ppipi_h = Kokkos::create_mirror_view(Ppipi_d);
-          auto PAA_h = Kokkos::create_mirror_view(PAA_d);
-          auto ReC_h = Kokkos::create_mirror_view(ReC_d);
-          for (int b = 0; b < nb; b++) {
-            Ppipi_h(b) = field_Pphi[b];
-            PAA_h(b) = field_PAA[b];
-            ReC_h(b) = field_ReC[b];
-          }
-          Kokkos::deep_copy(Ppipi_d, Ppipi_h);
-          Kokkos::deep_copy(PAA_d, PAA_h);
-          Kokkos::deep_copy(ReC_d, ReC_h);
-        }
-
-        field_binning_kokkos(d_field_ft_buf, ft_A, nmodes, scale,
+      if (ft.on_device()) {
+        on_device = true;
+        field_binning_kokkos(field_keep.dev, ft.dev, nmodes, scale,
                              field_bins.device(), Ppipi_d, PAA_d, ReC_d);
-
-        auto Ppipi_h2 =
-            Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Ppipi_d);
-        auto PAA_h2 =
-            Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), PAA_d);
-        auto ReC_h2 =
-            Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ReC_d);
-        for (int b = 0; b < nb; b++) {
-          field_Pphi[b] = Ppipi_h2(b);
-          field_PAA[b] = PAA_h2(b);
-          field_ReC[b] = ReC_h2(b);
-        }
       } else
 #endif
       {
-        (void)mtype;
-        const std::complex<double> *ft_A = fftw3d->execute_host(qdata);
-        field_binning_host(field_ft_buf.data(), ft_A, nmodes, scale,
+        field_binning_host(field_keep.host, ft.host, nmodes, scale,
                            field_bins.host(), field_Pphi.data(),
                            field_PAA.data(), field_ReC.data());
       }
-      VecRestoreArrayReadAndMemType(qfull, &qdata);
     }
 
     // --- With vector_spectra: V_a(x) with the same local n(x), |V_a(k)|^2 ---
-    if (model->data.ahandler.vector_spectra) {
+    if (vector) {
       rotated_charge_component(da, *solution, a, true, da1, qglob);
-      qfull = gatherQToZero();
-      if (rank == 0) {
-        const PetscScalar *qdata;
-        PetscMemType mtype;
-        VecGetArrayReadAndMemType(qfull, &qdata, &mtype);
+      ft = xf->forward();
+      if (root) {
 #ifdef SFGPU_CUFFT
-        if (PetscMemTypeDevice(mtype)) {
-          Kokkos::fence();
-          const cufftDoubleComplex *ft_V = fftw3d->execute_device(qdata);
-          Kokkos::View<double *> PVV_d("PVV", nb);
-          auto PVV_h = Kokkos::create_mirror_view(PVV_d);
-          for (int b = 0; b < nb; b++) PVV_h(b) = field_PVV[b];
-          Kokkos::deep_copy(PVV_d, PVV_h);
-          field_binning_single_kokkos(ft_V, nmodes, scale,
+        if (ft.on_device()) {
+          field_binning_single_kokkos(ft.dev, nmodes, scale,
                                       field_bins.device(), PVV_d);
-          Kokkos::deep_copy(PVV_h, PVV_d);
-          for (int b = 0; b < nb; b++) field_PVV[b] = PVV_h(b);
         } else
 #endif
         {
-          (void)mtype;
-          const std::complex<double> *ft_V = fftw3d->execute_host(qdata);
-          field_binning_single_host(ft_V, nmodes, scale, field_bins.host(),
+          field_binning_single_host(ft.host, nmodes, scale, field_bins.host(),
                                     field_PVV.data());
         }
-        VecRestoreArrayReadAndMemType(qfull, &qdata);
       }
     }
   } // end loop over a
 
+#ifdef SFGPU_CUFFT
+  // 3. Device accumulators back to the host
+  if (root && on_device) {
+    auto P = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Ppipi_d);
+    auto A = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), PAA_d);
+    auto C = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ReC_d);
+    auto V = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), PVV_d);
+    for (int b = 0; b < nb; b++) {
+      field_Pphi[b] = P(b);
+      field_PAA[b] = A(b);
+      field_ReC[b] = C(b);
+      field_PVV[b] = V(b);
+    }
+  }
+#endif
+
   // 4. Normalize: divide by the (time-independent) full k-space mode count
   //    per bin, summed over Nphi components.  Nshell was precomputed in the
   //    constructor per component; multiply by Nphi for the trace.
-  if (rank == 0) {
+  if (root) {
     for (int b = 0; b < nb; b++) {
       const double Nb = field_Nshell[b] * ModelAData::Nphi;
       if (Nb > 0.0) {
@@ -1567,57 +1410,23 @@ void Measurer::setupAnalyticalCoarsening(Vec *U) {
   setupSpectra();
   finalizeAnalyticalCoarsening();
   DM &da = model->domain;
-  const size_t nmodes = fftw3d ? fftw3d->size_out() : 0;
+  const size_t nmodes = xf->nmodes();
   constexpr PetscInt Ndof = ModelAData::Ndof;
 
-  PetscMPIInt rank;
-  MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
-
   for (PetscInt c = 0; c < Ndof; c++) {
-    // Component c to rank 0 in natural ordering (as in computeFieldSpectra)
-    get_field_component(da, *U, c, da1, qglob);
-    Vec qfull = qglob;
-    if (toZero) {
-      DMDAGlobalToNaturalBegin(da1, qglob, INSERT_VALUES, qnat);
-      DMDAGlobalToNaturalEnd(da1, qglob, INSERT_VALUES, qnat);
-      VecScatterBegin(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD);
-      VecScatterEnd(toZero, qnat, qseq, INSERT_VALUES, SCATTER_FORWARD);
-      qfull = qseq;
-    }
-    if (rank == 0) {
-      const PetscScalar *qdata;
-      PetscMemType mtype;
-      VecGetArrayReadAndMemType(qfull, &qdata, &mtype);
-#ifdef SFGPU_CUFFT
-      if (PetscMemTypeDevice(mtype)) {
-        if (!d_coarse_ft) {
-          if (cudaMalloc(&d_coarse_ft,
-                         Ndof * nmodes * sizeof(cufftDoubleComplex)) !=
-                  cudaSuccess ||
-              cudaMalloc(&d_coarse_work,
-                         nmodes * sizeof(cufftDoubleComplex)) != cudaSuccess) {
-            throw std::runtime_error(
-                "analytical coarsening: cudaMalloc of the spectra failed");
-          }
-          coarse_on_device = true;
-        }
-        Kokkos::fence();
-        const cufftDoubleComplex *ft = fftw3d->execute_device(qdata);
-        cudaMemcpy(d_coarse_ft + c * nmodes, ft,
-                   nmodes * sizeof(cufftDoubleComplex),
-                   cudaMemcpyDeviceToDevice);
-      } else
-#endif
-      {
-        (void)mtype;
-        if (coarse_ft.empty()) {
-          coarse_ft.resize(Ndof * nmodes);
-          coarse_work.resize(nmodes);
-        }
-        const std::complex<double> *ft = fftw3d->execute_host(qdata);
-        std::copy(ft, ft + nmodes, coarse_ft.begin() + c * nmodes);
+    // Component c to rank 0, transformed and kept (spectrum c of coarse_ft)
+    get_field_component(da, *U, c, xf->dm1(), xf->scratch());
+    xf->forward();
+    if (xf->root()) {
+      if (!coarse_ft.host && !coarse_ft.on_device()) {
+        coarse_ft = xf->alloc(Ndof);
       }
-      VecRestoreArrayReadAndMemType(qfull, &qdata);
+      Transform3D::Buffer dst = coarse_ft;
+      if (dst.host) dst.host += c * nmodes;
+#ifdef SFGPU_CUFFT
+      if (dst.dev) dst.dev += c * nmodes;
+#endif
+      xf->keep(dst);
     }
   }
 }
@@ -1626,15 +1435,12 @@ void Measurer::analyticalCoarsenedField(double tau, Vec *out) {
   DM &da = model->domain;
   const auto &data = model->data;
   const auto &coeff = data.acoefficients;
-  const size_t nmodes = fftw3d ? fftw3d->size_out() : 0;
+  const size_t nmodes = xf->nmodes();
   constexpr PetscInt Ndof = ModelAData::Ndof;
   const double ntot = static_cast<double>(N) * N * N;
   const std::vector<double> lx = laplacian_1d(N, data.hX());
   const std::vector<double> ly = laplacian_1d(N, data.hY());
   const std::vector<double> lz = laplacian_1d(N, data.hZ());
-
-  PetscMPIInt rank;
-  MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
 
   for (PetscInt c = 0; c < Ndof; c++) {
     // phi diffuses with Gamma and is driven by Gamma H sigma/f (phi_0 only),
@@ -1646,59 +1452,34 @@ void Measurer::analyticalCoarsenedField(double tau, Vec *out) {
                        coeff.sigmabyf(data.atime.t()) * tau
                  : 0.;
 
-    Vec qfull = toZero ? qseq : qglob;
-    if (rank == 0) {
-      PetscScalar *qdata;
-      PetscMemType mtype;
-      VecGetArrayWriteAndMemType(qfull, &qdata, &mtype);
+    // Decayed spectrum into the work buffer (rank 0)
+    Transform3D::Buffer w;
+    if (xf->root()) {
+      w = xf->work();
 #ifdef SFGPU_CUFFT
-      if (coarse_on_device) {
-        decay_spectrum_kokkos(d_coarse_ft + c * nmodes, d_coarse_work, N, lx,
-                              ly, lz, coef_tau, zero_shift, 1. / ntot);
-        if (PetscMemTypeDevice(mtype)) {
-          fftw3d->execute_inverse_device(d_coarse_work, qdata);
-        } else {
-          throw std::runtime_error(
-              "analytical coarsening: spectra on the device but the field "
-              "vector on the host");
+      if (coarse_ft.on_device()) {
+        if (!w.on_device()) {
+          throw std::runtime_error("analytical coarsening: spectra on the "
+                                   "device but the work buffer on the host");
         }
+        decay_spectrum_kokkos(coarse_ft.dev + c * nmodes, w.dev, N, lx, ly, lz,
+                              coef_tau, zero_shift, 1. / ntot);
       } else
 #endif
       {
-        (void)mtype;
-        decay_spectrum_host(coarse_ft.data() + c * nmodes, coarse_work.data(),
-                            N, lx, ly, lz, coef_tau, zero_shift, 1. / ntot);
-        fftw3d->execute_inverse_host(coarse_work.data(), qdata);
+        decay_spectrum_host(coarse_ft.host + c * nmodes, w.host, N, lx, ly, lz,
+                            coef_tau, zero_shift, 1. / ntot);
       }
-      VecRestoreArrayWriteAndMemType(qfull, &qdata);
     }
-    // Back from rank 0 in natural ordering to the distributed global vector
-    if (toZero) {
-      VecScatterBegin(toZero, qseq, qnat, INSERT_VALUES, SCATTER_REVERSE);
-      VecScatterEnd(toZero, qseq, qnat, INSERT_VALUES, SCATTER_REVERSE);
-      DMDANaturalToGlobalBegin(da1, qnat, INSERT_VALUES, qglob);
-      DMDANaturalToGlobalEnd(da1, qnat, INSERT_VALUES, qglob);
-    }
-    set_field_component(da, *out, c, da1, qglob);
+
+    // Back to real space, distributed, into component c of out
+    xf->inverse_to_scratch(w);
+    set_field_component(da, *out, c, xf->dm1(), xf->scratch());
   }
 }
 
 void Measurer::finalizeAnalyticalCoarsening() {
-  coarse_ft.clear();
-  coarse_ft.shrink_to_fit();
-  coarse_work.clear();
-  coarse_work.shrink_to_fit();
-#ifdef SFGPU_CUFFT
-  if (d_coarse_ft) {
-    cudaFree(d_coarse_ft);
-    d_coarse_ft = nullptr;
-  }
-  if (d_coarse_work) {
-    cudaFree(d_coarse_work);
-    d_coarse_work = nullptr;
-  }
-#endif
-  coarse_on_device = false;
+  Transform3D::free_buffer(coarse_ft);
 }
 
 void rotate_to_vev(nvector<std::complex<double>, 2> &wallk,
@@ -1996,27 +1777,11 @@ static void kick_twist_kokkos(const double *u, double *T, size_t N, int c) {
 // Component c of the solution to rank 0 in natural ordering, copied into
 // the device buffer dst (rank 0 only). Collective.
 void Measurer::kickGatherComponent(Vec *solution, PetscInt c, double *dst) {
-  // Component c to rank 0 (all ranks take part)
-  get_field_component(model->domain, *solution, c, da1, qglob);
-  Vec qfull = gatherQToZero();
-
-  // Copy into the device buffer on rank 0
-  PetscMPIInt rank;
-  MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
-  if (rank != 0) return;
+  // Component c to rank 0 (all ranks take part), copied into dst there
+  get_field_component(model->domain, *solution, c, xf->dm1(), xf->scratch());
 #ifdef SFGPU_CUFFT
-  const PetscScalar *qdata;
-  PetscMemType mtype;
-  VecGetArrayReadAndMemType(qfull, &qdata, &mtype);
-  if (!PetscMemTypeDevice(mtype)) {
-    throw std::runtime_error("charge kick: the field is not on the device");
-  }
-  Kokkos::fence();
-  const size_t ntot = static_cast<size_t>(N) * N * N;
-  cudaMemcpy(dst, qdata, ntot * sizeof(double), cudaMemcpyDeviceToDevice);
-  VecRestoreArrayReadAndMemType(qfull, &qdata);
+  xf->gather_to(dst);
 #else
-  (void)qfull;
   (void)dst;
 #endif
 }
@@ -2054,55 +1819,31 @@ void Measurer::bandLimitCharges(Vec *solution, double kmax) {
   throw std::runtime_error("charge_kick_kmax needs the cuFFT build");
 #else
   setupSpectra();
-  PetscMPIInt rank;
-  MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
-
-  // One work spectrum on rank 0
-  const size_t nmodes = (rank == 0) ? fftw3d->size_out() : 0;
-  cufftDoubleComplex *work = nullptr;
-  if (rank == 0 && cudaMalloc(&work, nmodes * sizeof(cufftDoubleComplex)) !=
-                       cudaSuccess) {
-    throw std::runtime_error("charge_kick_kmax: cudaMalloc failed");
-  }
   DM &da = model->domain;
   for (int c = 0; c < 6; c++) {
-    // Charge c to rank 0 in natural ordering
+    // Charge c to rank 0 and its spectrum
     const PetscInt comp = ModelAData::OffsetA + c;
-    get_field_component(da, *solution, comp, da1, qglob);
-    Vec qfull = gatherQToZero();
-    if (rank == 0) {
-      PetscScalar *qdata;
-      PetscMemType mtype;
-      VecGetArrayAndMemType(qfull, &qdata, &mtype);
-      if (!PetscMemTypeDevice(mtype)) {
+    get_field_component(da, *solution, comp, xf->dm1(), xf->scratch());
+    const Transform3D::Spectrum ft = xf->forward();
+
+    // Drop |k| >= kmax (rank 0), transform back and return to the solution
+    Transform3D::Buffer w;
+    if (xf->root()) {
+      if (!ft.on_device()) {
         throw std::runtime_error("charge_kick_kmax: field not on the device");
       }
-      Kokkos::fence();
-
-      // FFT, drop |k| >= kmax, transform back in place
-      const cufftDoubleComplex *ft = fftw3d->execute_device(qdata);
-      kick_bandlimit_kokkos(ft, work, N, kmax);
-      fftw3d->execute_inverse_device(work, qdata);
-      VecRestoreArrayAndMemType(qfull, &qdata);
+      w = xf->work();
+      kick_bandlimit_kokkos(ft.dev, w.dev, N, kmax);
     }
-
-    // Back to the distributed solution
-    if (toZero) {
-      VecScatterBegin(toZero, qseq, qnat, INSERT_VALUES, SCATTER_REVERSE);
-      VecScatterEnd(toZero, qseq, qnat, INSERT_VALUES, SCATTER_REVERSE);
-      DMDANaturalToGlobalBegin(da1, qnat, INSERT_VALUES, qglob);
-      DMDANaturalToGlobalEnd(da1, qnat, INSERT_VALUES, qglob);
-    }
-    set_field_component(da, *solution, comp, da1, qglob);
+    xf->inverse_to_scratch(w);
+    set_field_component(da, *solution, comp, xf->dm1(), xf->scratch());
   }
-
-  if (work) cudaFree(work);
 #endif
 }
 
 void Measurer::freeChargeKick() {
 #ifdef SFGPU_CUFFT
-  for (cufftDoubleComplex **p : {&d_kick_eta, &d_kick_nk, &d_kick_work}) {
+  for (cufftDoubleComplex **p : {&d_kick_eta, &d_kick_nk}) {
     if (*p) cudaFree(*p);
     *p = nullptr;
   }
@@ -2141,7 +1882,7 @@ void Measurer::setupChargeKick(Vec *solution, double eps) {
   PetscMPIInt rank;
   MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
   const size_t ntot = static_cast<size_t>(N) * N * N;
-  const size_t nmodes = (rank == 0) ? fftw3d->size_out() : 0;
+  const size_t nmodes = xf->nmodes();
   if (rank == 0) {
     bool ok = cudaMalloc(&d_kick_eta, 6 * nmodes * sizeof(cufftDoubleComplex)) ==
                   cudaSuccess &&
@@ -2149,8 +1890,6 @@ void Measurer::setupChargeKick(Vec *solution, double eps) {
     if (ah.kick_twist) {
       ok = ok &&
            cudaMalloc(&d_kick_nk, 4 * nmodes * sizeof(cufftDoubleComplex)) ==
-               cudaSuccess &&
-           cudaMalloc(&d_kick_work, nmodes * sizeof(cufftDoubleComplex)) ==
                cudaSuccess &&
            cudaMalloc(&d_kick_u, 4 * ntot * sizeof(double)) == cudaSuccess;
     }
@@ -2163,7 +1902,7 @@ void Measurer::setupChargeKick(Vec *solution, double eps) {
   for (int c = 0; c < 6; c++) {
     kickGatherComponent(solution, ModelAData::OffsetA + c, d_kick_T);
     if (rank == 0) {
-      const cufftDoubleComplex *ft = fftw3d->execute_device(d_kick_T);
+      const cufftDoubleComplex *ft = xf->forward(d_kick_T).dev;
       kick_scale_kokkos(ft, d_kick_eta + c * nmodes, nmodes, 1. / eps);
 
       Kokkos::View<double *> out("kickN", nb);
@@ -2190,7 +1929,7 @@ void Measurer::measure_charge_kick(Vec *solution) {
   PetscMPIInt rank;
   MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
   const size_t ntot = static_cast<size_t>(N) * N * N;
-  const size_t nmodes = (rank == 0) ? fftw3d->size_out() : 0;
+  const size_t nmodes = xf->nmodes();
   const double scale = 1. / (static_cast<double>(ntot) * ntot);
   std::fill(kick_X.begin(), kick_X.end(), 0.);
   std::fill(kick_XT0.begin(), kick_XT0.end(), 0.);
@@ -2212,7 +1951,7 @@ void Measurer::measure_charge_kick(Vec *solution) {
   for (int c = 0; c < 6; c++) {
     kickGatherComponent(solution, ModelAData::OffsetA + c, d_kick_T);
     if (rank == 0) {
-      const cufftDoubleComplex *ft = fftw3d->execute_device(d_kick_T);
+      const cufftDoubleComplex *ft = xf->forward(d_kick_T).dev;
       corr_into(ft, c, kick_X, c < 3 ? 0 : 1);
       corr_into(ft, c < 3 ? c + 3 : c - 3, kick_X, c < 3 ? 2 : 3);
     }
@@ -2227,13 +1966,13 @@ void Measurer::measure_charge_kick(Vec *solution) {
   kick_normalize_kokkos(d_kick_u, ntot);
   for (int c = 0; c < 6; c++) {
     kick_twist_kokkos(d_kick_u, d_kick_T, N, c);
-    corr_into(fftw3d->execute_device(d_kick_T), c, kick_XT0, c < 3 ? 0 : 1);
+    corr_into(xf->forward(d_kick_T).dev, c, kick_XT0, c < 3 ? 0 : 1);
   }
   if (nflow == 0) return;
 
   // 3. Flowed field u(k) = exp(-l2 khat^2/2) n(k), its norm and twist
   for (int a = 0; a < ModelAData::Nphi; a++) {
-    const cufftDoubleComplex *ft = fftw3d->execute_device(d_kick_u + a * ntot);
+    const cufftDoubleComplex *ft = xf->forward(d_kick_u + a * ntot).dev;
     cudaMemcpy(d_kick_nk + a * nmodes, ft, nmodes * sizeof(cufftDoubleComplex),
                cudaMemcpyDeviceToDevice);
   }
@@ -2241,17 +1980,18 @@ void Measurer::measure_charge_kick(Vec *solution) {
   const std::vector<double> lx = laplacian_1d(N, data.hX());
   const std::vector<double> ly = laplacian_1d(N, data.hY());
   const std::vector<double> lz = laplacian_1d(N, data.hZ());
+  cufftDoubleComplex *work = xf->work().dev;
   for (size_t l = 0; l < nflow; l++) {
     for (int a = 0; a < ModelAData::Nphi; a++) {
-      decay_spectrum_kokkos(d_kick_nk + a * nmodes, d_kick_work, N, lx, ly, lz,
+      decay_spectrum_kokkos(d_kick_nk + a * nmodes, work, N, lx, ly, lz,
                             0.5 * ah.kick_flow_l2[l], 0.,
                             1. / static_cast<double>(ntot));
-      fftw3d->execute_inverse_device(d_kick_work, d_kick_u + a * ntot);
+      xf->inverse(work, d_kick_u + a * ntot);
     }
     kick_Z[l] = kick_norm2_kokkos(d_kick_u, ntot);
     for (int c = 0; c < 6; c++) {
       kick_twist_kokkos(d_kick_u, d_kick_T, N, c);
-      corr_into(fftw3d->execute_device(d_kick_T), c, kick_XT,
+      corr_into(xf->forward(d_kick_T).dev, c, kick_XT,
                 2 * l + (c < 3 ? 0 : 1));
     }
   }
