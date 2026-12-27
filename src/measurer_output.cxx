@@ -122,6 +122,15 @@ measurer_output_fasthdf5::measurer_output_fasthdf5(Measurer *in,
   if (vector_spectra) {
     fields_PVV = std::make_unique<ntuple<1>>(NN1, "fields_PVV", file_id);
   }
+
+  // Fixed-frame spectra (same bins and rows as the field spectra)
+  if (measure->getModel()->data.ahandler.fixed_frame_spectra) {
+    fixed_Pphi0 = std::make_unique<ntuple<1>>(NN1, "fixed_Pphi0", file_id);
+    fixed_PphiT = std::make_unique<ntuple<1>>(NN1, "fixed_PphiT", file_id);
+    fixed_PA = std::make_unique<ntuple<1>>(NN1, "fixed_PA", file_id);
+    fixed_PV = std::make_unique<ntuple<1>>(NN1, "fixed_PV", file_id);
+    fixed_ReAV = std::make_unique<ntuple<1>>(NN1, "fixed_ReAV", file_id);
+  }
   fields_kbins = std::make_unique<ntuple<1>>(NN1, "fields_kbins", file_id);
   fields_nshell = std::make_unique<ntuple<1>>(NN1, "fields_Nshell", file_id);
   NN1 = {nfb + 1};
@@ -288,6 +297,20 @@ void measurer_output_fasthdf5::save_field_spectra(const std::string &what) {
   if (fields_PVV) {
     fields_PVV->row = measure->field_PVV;
     fields_PVV->fill();
+  }
+
+  // Fixed-frame spectra
+  if (fixed_Pphi0) {
+    fixed_Pphi0->row = measure->fixed_Pphi0;
+    fixed_Pphi0->fill();
+    fixed_PphiT->row = measure->fixed_PphiT;
+    fixed_PphiT->fill();
+    fixed_PA->row = measure->fixed_PA;
+    fixed_PA->fill();
+    fixed_PV->row = measure->fixed_PV;
+    fixed_PV->fill();
+    fixed_ReAV->row = measure->fixed_ReAV;
+    fixed_ReAV->fill();
   }
 }
 

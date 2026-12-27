@@ -284,6 +284,9 @@ void run_event(const int &ievent, ModelA *const model, Stepper *const step,
       PetscLogStagePush(prof.measure_stage);
       PetscLogEventBegin(measurements, 0, 0, 0, 0);
       measurer.measure_field_spectra(&model->solution);
+      if (ahandler.fixed_frame_spectra) {
+        measurer.measure_fixed_frame_spectra(&model->solution);
+      }
       if (rank == 0) {
         measurer_output->save_field_spectra();
       }

@@ -1243,6 +1243,110 @@ void Measurer::computeFieldSpectra(Vec *solution) {
   }
 }
 
+// computeFixedFrameSpectra: 3D spectra of the stored components, no rotation.
+// H is along phi_0 (Stepper: H[4] = {H sigma/f, 0, 0, 0}). The six stored
+// charges are rho = (A_1, A_2, A_3, V_1, V_2, V_3) at OffsetA..OffsetA+5:
+// contract_rho with n = e_0 gives A = (0, rho_0, rho_1, rho_2) and
+// V = (0, rho_3, rho_4, rho_5). Same bins and convention as the field
+// spectra; each dataset is the mean per mode and per component.
+void Measurer::computeFixedFrameSpectra(Vec *solution) {
+  setupFieldBins();
+  DM &da = model->domain;
+  const int nb = NFieldBins;
+  const double ntot = static_cast<double>(N) * N * N;
+  const double scale = 1.0 / (ntot * ntot);
+  const size_t nmodes = xf->nmodes();
+  const bool root = xf->root();
+
+  // Host accumulators
+  for (auto *v : {&fixed_Pphi0, &fixed_PphiT, &fixed_PA, &fixed_PV,
+                  &fixed_ReAV}) {
+    std::fill(v->begin(), v->end(), 0.0);
+  }
+
+#ifdef SFGPU_CUFFT
+  // Device accumulators, used if the spectra are there
+  Kokkos::View<double *> P0_d("P0", nb), PT_d("PT", nb), PA_d("PA", nb),
+      PV_d("PV", nb), ReAV_d("ReAV", nb);
+  bool on_device = false;
+#endif
+
+  // phi_0, then phi_1..3: |phi_a(k)|^2 into P0 or PT
+  for (int a = 0; a < ModelAData::Nphi; a++) {
+    get_field_component(da, *solution, a, xf->dm1(), xf->scratch());
+    const Transform3D::Spectrum ft = xf->forward();
+    if (!root) continue;
+#ifdef SFGPU_CUFFT
+    if (ft.on_device()) {
+      on_device = true;
+      field_binning_single_kokkos(ft.dev, nmodes, scale, field_bins.device(),
+                                  a == 0 ? P0_d : PT_d);
+      continue;
+    }
+#endif
+    field_binning_single_host(ft.host, nmodes, scale, field_bins.host(),
+                              a == 0 ? fixed_Pphi0.data()
+                                     : fixed_PphiT.data());
+  }
+
+  // For i = 1..3: A_i(k) kept, then V_i(k); |A_i|^2, |V_i|^2, Re[A_i V_i*]
+  for (int i = 0; i < 3; i++) {
+
+    // Stored axial charge i, transformed and kept
+    get_field_component(da, *solution, ModelAData::OffsetA + i, xf->dm1(),
+                        xf->scratch());
+    xf->forward();
+    if (root) {
+      if (!field_keep.host && !field_keep.on_device()) {
+        field_keep = xf->alloc(1);
+      }
+      xf->keep(field_keep);
+    }
+
+    // Stored vector charge i, binned with the axial one
+    get_field_component(da, *solution, ModelAData::OffsetA + 3 + i, xf->dm1(),
+                        xf->scratch());
+    const Transform3D::Spectrum ft = xf->forward();
+    if (!root) continue;
+#ifdef SFGPU_CUFFT
+    if (ft.on_device()) {
+      field_binning_kokkos(field_keep.dev, ft.dev, nmodes, scale,
+                           field_bins.device(), PA_d, PV_d, ReAV_d);
+      continue;
+    }
+#endif
+    field_binning_host(field_keep.host, ft.host, nmodes, scale,
+                       field_bins.host(), fixed_PA.data(), fixed_PV.data(),
+                       fixed_ReAV.data());
+  }
+
+#ifdef SFGPU_CUFFT
+  // Device accumulators back to the host
+  if (root && on_device) {
+    const std::pair<Kokkos::View<double *>, std::vector<double> *> acc[] = {
+        {P0_d, &fixed_Pphi0}, {PT_d, &fixed_PphiT}, {PA_d, &fixed_PA},
+        {PV_d, &fixed_PV},    {ReAV_d, &fixed_ReAV}};
+    for (const auto &[d, h] : acc) {
+      auto m = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d);
+      for (int b = 0; b < nb; b++) (*h)[b] = m(b);
+    }
+  }
+#endif
+
+  // Mean per mode and per component: phi_0 is one component, the others three
+  if (root) {
+    for (int b = 0; b < nb; b++) {
+      const double Nb = field_Nshell[b];
+      if (Nb <= 0.0) continue;
+      fixed_Pphi0[b] /= Nb;
+      fixed_PphiT[b] /= 3 * Nb;
+      fixed_PA[b] /= 3 * Nb;
+      fixed_PV[b] /= 3 * Nb;
+      fixed_ReAV[b] /= 3 * Nb;
+    }
+  }
+}
+
 // Given the fourier transform of phi_a(t,k) and other fields
 // stored in the wallk strucutre, compute the rotated fields
 // The zero mode has phi(t,0) defines a unit four vector n_a

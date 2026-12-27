@@ -139,6 +139,16 @@ public:
   std::vector<double> field_PVV;      // mean |V_a(k)|^2 per bin (only with
                                       // vector_spectra)
 
+  // Fixed-frame spectra (fixed_frame_spectra), same bins and convention, mean
+  // per mode and per component: phi_0 (along H); the transverse phi_1..3;
+  // the stored axial charges rho_0i (A_i, i = 1..3) and vector charges
+  // (V_i); Re[A_i(k) V_i(k)*] summed over like index
+  std::vector<double> fixed_Pphi0;
+  std::vector<double> fixed_PphiT;
+  std::vector<double> fixed_PA;
+  std::vector<double> fixed_PV;
+  std::vector<double> fixed_ReAV;
+
   // Charge-kick diagnostics (setupChargeKick, measure_charge_kick), binned
   // like the field spectra; each entry is sum over the shell of
   // weight * Re[f(k) eta_c(k)*] / N^6 (no division by the mode count), with
@@ -274,6 +284,10 @@ public:
       field_PAA.assign(NFieldBins, 0.0);
       field_ReC.assign(NFieldBins, 0.0);
       field_PVV.assign(NFieldBins, 0.0);
+      for (auto *v : {&fixed_Pphi0, &fixed_PphiT, &fixed_PA, &fixed_PV,
+                      &fixed_ReAV}) {
+        v->assign(NFieldBins, 0.0);
+      }
 
       // Bin table, mode count and mean |k| per bin (time-independent); the
       // edges above are kept for the output, the table uses the same edges in
@@ -330,6 +344,12 @@ public:
   // measure_topcharge.
   void measure_field_spectra(Vec *solution) { computeFieldSpectra(solution); }
 
+  // Spectra of the stored components in the fixed frame (fixed_* datasets).
+  // Collective.
+  void measure_fixed_frame_spectra(Vec *solution) {
+    computeFixedFrameSpectra(solution);
+  }
+
   // Exact coarsening for simple dissipation (preserve_norm = false). The
   // coarsening diffusion is then linear: every Fourier mode of a field
   // component decays as exp(-c lambda(k) tau), with the lattice Laplacian
@@ -375,6 +395,7 @@ private:
   void computeDerivedObs();
   void computeTopChargeFourier(Vec *solution);
   void computeFieldSpectra(Vec *solution);
+  void computeFixedFrameSpectra(Vec *solution);
   void computeN0Stats(Vec *solution);
   void computeN0Relation(Vec *solution);
   void setupFieldBins();

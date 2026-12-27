@@ -42,5 +42,6 @@
   "NCoarsenSpectra": 4,
   "timesteps_coarsening": 100,
   "preserve_norm": true
- }
+ },
+ "fixed_frame_spectra": true
 }

@@ -122,6 +122,12 @@ private:
   std::unique_ptr<ntuple<1>> fields_PAA;
   std::unique_ptr<ntuple<1>> fields_ReC;
   std::unique_ptr<ntuple<1>> fields_PVV; // only with vector_spectra
+  // Fixed-frame spectra, only with fixed_frame_spectra (rows = fields_time)
+  std::unique_ptr<ntuple<1>> fixed_Pphi0;
+  std::unique_ptr<ntuple<1>> fixed_PphiT;
+  std::unique_ptr<ntuple<1>> fixed_PA;
+  std::unique_ptr<ntuple<1>> fixed_PV;
+  std::unique_ptr<ntuple<1>> fixed_ReAV;
   std::unique_ptr<ntuple<1>> fields_time;
   std::unique_ptr<ntuple<1>> fields_kbins;
   std::unique_ptr<ntuple<1>> fields_nshell;
