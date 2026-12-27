@@ -537,16 +537,23 @@ int shell_index(int kz, int ky, int kx, int Nlat, int nbins) {
   return (m < nbins) ? m : nbins - 1;
 }
 
-#ifdef SFGPU_KOKKOS
-// One value per owned site of the 1-dof DMDA used for the spectra
-using SiteValueView =
-    Kokkos::Experimental::OffsetView<PetscScalar ***, Kokkos::LayoutRight,
-                                     KokkosMemSpace>;
+// Index of site (i, j, k) in this rank's block of Transform3D (x fastest)
+static inline size_t blk_idx(const Transform3D::Block &q, PetscInt i,
+                             PetscInt j, PetscInt k) {
+  return (static_cast<size_t>(k - q.zs) * q.ym + (j - q.ys)) * q.xm + (i - q.xs);
+}
 
-// GPU kernel: compute q(x) at each owned site into q (a global vector of
-// da1). localU is the ghosted solution.
-static PetscErrorCode topcharge_kernel_kokkos(DM da, Vec localU, DM da1,
-                                              Vec q, double prefac,
+#ifdef SFGPU_KOKKOS
+// This rank's block of Transform3D as a view, indexed (k - zs, j - ys, i - xs)
+using BlockView =
+    Kokkos::View<PetscScalar ***, Kokkos::LayoutRight, KokkosMemSpace,
+                 Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+// GPU kernel: compute q(x) at each owned site into this rank's block q of
+// Transform3D. localU is the ghosted solution.
+static PetscErrorCode topcharge_kernel_kokkos(DM da, Vec localU,
+                                              const Transform3D::Block &q,
+                                              double prefac,
                                               double inv2hx, double inv2hy,
                                               double inv2hz) {
   PetscFunctionBeginUser;
@@ -555,8 +562,7 @@ static PetscErrorCode topcharge_kernel_kokkos(DM da, Vec localU, DM da1,
 
   ConstNodeView u;
   PetscCall(DMDAVecGetKokkosOffsetViewDOF(da, localU, &u));
-  SiteValueView qv;
-  PetscCall(DMDAVecGetKokkosOffsetViewWrite(da1, q, &qv));
+  BlockView qv(q.data, q.zm, q.ym, q.xm);
 
   Kokkos::parallel_for(
       "TopChargeDensity",
@@ -570,37 +576,34 @@ static PetscErrorCode topcharge_kernel_kokkos(DM da, Vec localU, DM da1,
           Dy[a] = (u(k, j + 1, i, a) - u(k, j - 1, i, a)) * inv2hy;
           Dz[a] = (u(k + 1, j, i, a) - u(k - 1, j, i, a)) * inv2hz;
         }
-        qv(k, j, i) = prefac * det4x4(phi, Dx, Dy, Dz);
+        qv(k - zs, j - ys, i - xs) = prefac * det4x4(phi, Dx, Dy, Dz);
       });
   Kokkos::fence();
 
-  PetscCall(DMDAVecRestoreKokkosOffsetViewWrite(da1, q, &qv));
   PetscCall(DMDAVecRestoreKokkosOffsetViewDOF(da, localU, &u));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-// GPU kernel: copy the field component c of the solution U into q (a global
-// vector of da1)
-static PetscErrorCode field_component_kokkos(DM da, Vec U, PetscInt c, DM da1,
-                                             Vec q) {
+// GPU kernel: copy the field component c of the solution U into this rank's
+// block q of Transform3D
+static PetscErrorCode field_component_kokkos(DM da, Vec U, PetscInt c,
+                                             const Transform3D::Block &q) {
   PetscFunctionBeginUser;
   PetscInt xs, ys, zs, xm, ym, zm;
   PetscCall(DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm));
 
   ConstNodeView u;
   PetscCall(DMDAVecGetKokkosOffsetViewDOF(da, U, &u));
-  SiteValueView qv;
-  PetscCall(DMDAVecGetKokkosOffsetViewWrite(da1, q, &qv));
+  BlockView qv(q.data, q.zm, q.ym, q.xm);
 
   Kokkos::parallel_for(
       "FieldComponent",
       SitePolicy({zs, ys, xs}, {zs + zm, ys + ym, xs + xm}),
       KOKKOS_LAMBDA(PetscInt k, PetscInt j, PetscInt i) {
-        qv(k, j, i) = u(k, j, i, c);
+        qv(k - zs, j - ys, i - xs) = u(k, j, i, c);
       });
   Kokkos::fence();
 
-  PetscCall(DMDAVecRestoreKokkosOffsetViewWrite(da1, q, &qv));
   PetscCall(DMDAVecRestoreKokkosOffsetViewDOF(da, U, &u));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -893,8 +896,7 @@ PetscErrorCode Measurer::radialSpectrum(double *Sk, double *Nshell,
 
 void Measurer::computeTopChargeFourier(Vec *solution) {
   setupSpectra();
-  DM da1 = xf->dm1();
-  Vec qglob = xf->scratch();
+  const Transform3D::Block &qb = xf->block();
 
   DM &da = model->domain;
   Vec localU;
@@ -909,8 +911,7 @@ void Measurer::computeTopChargeFourier(Vec *solution) {
 
 #ifdef SFGPU_KOKKOS
   if (is_kokkos_vec(*solution)) {
-    topcharge_kernel_kokkos(da, localU, da1, qglob, prefac, inv2hx, inv2hy,
-                            inv2hz);
+    topcharge_kernel_kokkos(da, localU, qb, prefac, inv2hx, inv2hy, inv2hz);
   } else
 #endif
   {
@@ -918,8 +919,6 @@ void Measurer::computeTopChargeFourier(Vec *solution) {
     DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm);
     G_node ***fld;
     DMDAVecGetArrayRead(da, localU, &fld);
-    PetscScalar ***q;
-    DMDAVecGetArray(da1, qglob, &q);
     for (PetscInt k = zs; k < zs + zm; k++) {
       for (PetscInt j = ys; j < ys + ym; j++) {
         for (PetscInt i = xs; i < xs + xm; i++) {
@@ -931,11 +930,10 @@ void Measurer::computeTopChargeFourier(Vec *solution) {
             Dy[a] = (fld[k][j + 1][i].f[a] - fld[k][j - 1][i].f[a]) * inv2hy;
             Dz[a] = (fld[k + 1][j][i].f[a] - fld[k - 1][j][i].f[a]) * inv2hz;
           }
-          q[k][j][i] = prefac * det4x4(phi, Dx, Dy, Dz);
+          qb.data[blk_idx(qb, i, j, k)] = prefac * det4x4(phi, Dx, Dy, Dz);
         }
       }
     }
-    DMDAVecRestoreArray(da1, qglob, &q);
     DMDAVecRestoreArrayRead(da, localU, &fld);
   }
   DMRestoreLocalVector(da, &localU);
@@ -1035,15 +1033,15 @@ static void field_binning_single_kokkos(const cufftDoubleComplex *ft,
 // -----------------------------------------------------------------------
 #ifdef SFGPU_KOKKOS
 static PetscErrorCode Avec_component_local_kokkos(DM da, Vec U, PetscInt a,
-                                                  bool dual, DM da1, Vec q) {
+                                                  bool dual,
+                                                  const Transform3D::Block &q) {
   PetscFunctionBeginUser;
   PetscInt xs, ys, zs, xm, ym, zm;
   PetscCall(DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm));
 
   ConstNodeView u;
   PetscCall(DMDAVecGetKokkosOffsetViewDOF(da, U, &u));
-  SiteValueView qv;
-  PetscCall(DMDAVecGetKokkosOffsetViewWrite(da1, q, &qv));
+  BlockView qv(q.data, q.zm, q.ym, q.xm);
 
   constexpr PetscInt oA = ModelAData::OffsetA;
   constexpr PetscInt Nphi = ModelAData::Nphi;
@@ -1069,11 +1067,10 @@ static PetscErrorCode Avec_component_local_kokkos(DM da, Vec U, PetscInt a,
         for (int l = 0; l < 6; l++) r[l] = u(k, j, i, oA + l);
         if (dual) O4Charges::dualize_rho(r, rd);
         const double result = O4Charges::contract_rho(n, dual ? rd : r, a);
-        qv(k, j, i) = result;
+        qv(k - zs, j - ys, i - xs) = result;
       });
   Kokkos::fence();
 
-  PetscCall(DMDAVecRestoreKokkosOffsetViewWrite(da1, q, &qv));
   PetscCall(DMDAVecRestoreKokkosOffsetViewDOF(da, U, &u));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -1083,10 +1080,10 @@ static PetscErrorCode Avec_component_local_kokkos(DM da, Vec U, PetscInt a,
 // n(x) = phi(x)/|phi(x)| of the solution-like vector U, or with dual the
 // vector density V_a(x) = contract_rho(n(x), dualize_rho(rho(x)))[a]
 static void rotated_charge_component(DM da, Vec U, PetscInt a, bool dual,
-                                     DM da1, Vec q) {
+                                     const Transform3D::Block &q) {
 #ifdef SFGPU_KOKKOS
   if (is_kokkos_vec(U)) {
-    Avec_component_local_kokkos(da, U, a, dual, da1, q);
+    Avec_component_local_kokkos(da, U, a, dual, q);
     return;
   }
 #endif
@@ -1094,8 +1091,6 @@ static void rotated_charge_component(DM da, Vec U, PetscInt a, bool dual,
   DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm);
   PetscScalar ****u;
   DMDAVecGetArrayDOFRead(da, U, &u);
-  PetscScalar ***qa;
-  DMDAVecGetArray(da1, q, &qa);
   for (PetscInt k = zs; k < zs + zm; k++) {
     for (PetscInt j = ys; j < ys + ym; j++) {
       for (PetscInt i = xs; i < xs + xm; i++) {
@@ -1117,11 +1112,10 @@ static void rotated_charge_component(DM da, Vec U, PetscInt a, bool dual,
         for (int l = 0; l < 6; l++) r[l] = u[k][j][i][ModelAData::OffsetA + l];
         if (dual) O4Charges::dualize_rho(r, rd);
         const double result = O4Charges::contract_rho(n, dual ? rd : r, a);
-        qa[k][j][i] = result;
+        q.data[blk_idx(q, i, j, k)] = result;
       }
     }
   }
-  DMDAVecRestoreArray(da1, q, &qa);
   DMDAVecRestoreArrayDOFRead(da, U, &u);
 }
 
@@ -1132,14 +1126,14 @@ static void rotated_charge_component(DM da, Vec U, PetscInt a, bool dual,
 // A_a(x) = contract_rho(n(x), rho(x))[a] with n(x) = phi(x)/|phi(x)|,
 // matching the local decomposition in computeSliceAveragePhase.
 // -----------------------------------------------------------------------
-static void get_field_component(DM da, Vec U, PetscInt c, DM da1, Vec q);
+static void get_field_component(DM da, Vec U, PetscInt c,
+                                const Transform3D::Block &q);
 
 void Measurer::computeFieldSpectra(Vec *solution) {
   setupFieldBins();
 
   DM &da = model->domain;
-  DM da1 = xf->dm1();
-  Vec qglob = xf->scratch();
+  const Transform3D::Block &qb = xf->block();
 
   // 1. Zero accumulators (kbins and Nshell are time-independent, set in ctor)
   const int nb = NFieldBins;
@@ -1165,7 +1159,7 @@ void Measurer::computeFieldSpectra(Vec *solution) {
   for (int a = 0; a < ModelAData::Nphi; a++) {
 
     // --- phi_a(k): transform and keep ---
-    get_field_component(da, *solution, a, da1, qglob);
+    get_field_component(da, *solution, a, qb);
     Transform3D::Spectrum ft = xf->forward();
     if (root) {
       if (!field_keep.host && !field_keep.on_device()) {
@@ -1175,7 +1169,7 @@ void Measurer::computeFieldSpectra(Vec *solution) {
     }
 
     // --- A_a(k) with the local n(x), binned with phi_a(k) ---
-    rotated_charge_component(da, *solution, a, false, da1, qglob);
+    rotated_charge_component(da, *solution, a, false, qb);
     ft = xf->forward();
     if (root) {
 #ifdef SFGPU_CUFFT
@@ -1194,7 +1188,7 @@ void Measurer::computeFieldSpectra(Vec *solution) {
 
     // --- With vector_spectra: V_a(x) with the same local n(x), |V_a(k)|^2 ---
     if (vector) {
-      rotated_charge_component(da, *solution, a, true, da1, qglob);
+      rotated_charge_component(da, *solution, a, true, qb);
       ft = xf->forward();
       if (root) {
 #ifdef SFGPU_CUFFT
@@ -1273,7 +1267,7 @@ void Measurer::computeFixedFrameSpectra(Vec *solution) {
 
   // phi_0, then phi_1..3: |phi_a(k)|^2 into P0 or PT
   for (int a = 0; a < ModelAData::Nphi; a++) {
-    get_field_component(da, *solution, a, xf->dm1(), xf->scratch());
+    get_field_component(da, *solution, a, xf->block());
     const Transform3D::Spectrum ft = xf->forward();
     if (!root) continue;
 #ifdef SFGPU_CUFFT
@@ -1293,8 +1287,7 @@ void Measurer::computeFixedFrameSpectra(Vec *solution) {
   for (int i = 0; i < 3; i++) {
 
     // Stored axial charge i, transformed and kept
-    get_field_component(da, *solution, ModelAData::OffsetA + i, xf->dm1(),
-                        xf->scratch());
+    get_field_component(da, *solution, ModelAData::OffsetA + i, xf->block());
     xf->forward();
     if (root) {
       if (!field_keep.host && !field_keep.on_device()) {
@@ -1304,8 +1297,7 @@ void Measurer::computeFixedFrameSpectra(Vec *solution) {
     }
 
     // Stored vector charge i, binned with the axial one
-    get_field_component(da, *solution, ModelAData::OffsetA + 3 + i, xf->dm1(),
-                        xf->scratch());
+    get_field_component(da, *solution, ModelAData::OffsetA + 3 + i, xf->block());
     const Transform3D::Spectrum ft = xf->forward();
     if (!root) continue;
 #ifdef SFGPU_CUFFT
@@ -1439,11 +1431,12 @@ static void decay_spectrum_kokkos(const cufftDoubleComplex *ft,
 }
 #endif
 
-// Copy component c of the solution-like vector U into the 1-dof vector q
-static void get_field_component(DM da, Vec U, PetscInt c, DM da1, Vec q) {
+// Copy component c of the solution-like vector U into this rank's block q
+static void get_field_component(DM da, Vec U, PetscInt c,
+                                const Transform3D::Block &q) {
 #ifdef SFGPU_KOKKOS
   if (is_kokkos_vec(U)) {
-    field_component_kokkos(da, U, c, da1, q);
+    field_component_kokkos(da, U, c, q);
     return;
   }
 #endif
@@ -1451,48 +1444,42 @@ static void get_field_component(DM da, Vec U, PetscInt c, DM da1, Vec q) {
   DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm);
   PetscScalar ****u;
   DMDAVecGetArrayDOFRead(da, U, &u);
-  PetscScalar ***qa;
-  DMDAVecGetArray(da1, q, &qa);
   for (PetscInt k = zs; k < zs + zm; k++)
     for (PetscInt j = ys; j < ys + ym; j++)
       for (PetscInt i = xs; i < xs + xm; i++)
-        qa[k][j][i] = u[k][j][i][c];
-  DMDAVecRestoreArray(da1, q, &qa);
+        q.data[blk_idx(q, i, j, k)] = u[k][j][i][c];
   DMDAVecRestoreArrayDOFRead(da, U, &u);
 }
 
 #ifdef SFGPU_KOKKOS
-// GPU kernel: write the 1-dof vector q into component c of U, leaving the
+// GPU kernel: write this rank's block q into component c of U, leaving the
 // other components unchanged
 static PetscErrorCode set_field_component_kokkos(DM da, Vec U, PetscInt c,
-                                                 DM da1, Vec q) {
+                                                 const Transform3D::Block &q) {
   PetscFunctionBeginUser;
   PetscInt xs, ys, zs, xm, ym, zm;
   PetscCall(DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm));
   NodeView u;
   PetscCall(DMDAVecGetKokkosOffsetViewDOF(da, U, &u));
-  Kokkos::Experimental::OffsetView<const PetscScalar ***, Kokkos::LayoutRight,
-                                   KokkosMemSpace>
-      qv;
-  PetscCall(DMDAVecGetKokkosOffsetView(da1, q, &qv));
+  BlockView qv(q.data, q.zm, q.ym, q.xm);
   Kokkos::parallel_for(
       "SetFieldComponent",
       SitePolicy({zs, ys, xs}, {zs + zm, ys + ym, xs + xm}),
       KOKKOS_LAMBDA(PetscInt k, PetscInt j, PetscInt i) {
-        u(k, j, i, c) = qv(k, j, i);
+        u(k, j, i, c) = qv(k - zs, j - ys, i - xs);
       });
   Kokkos::fence();
-  PetscCall(DMDAVecRestoreKokkosOffsetView(da1, q, &qv));
   PetscCall(DMDAVecRestoreKokkosOffsetViewDOF(da, U, &u));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 #endif
 
-// Write the 1-dof vector q into component c of U
-static void set_field_component(DM da, Vec U, PetscInt c, DM da1, Vec q) {
+// Write this rank's block q into component c of U
+static void set_field_component(DM da, Vec U, PetscInt c,
+                                const Transform3D::Block &q) {
 #ifdef SFGPU_KOKKOS
   if (is_kokkos_vec(U)) {
-    set_field_component_kokkos(da, U, c, da1, q);
+    set_field_component_kokkos(da, U, c, q);
     return;
   }
 #endif
@@ -1500,13 +1487,10 @@ static void set_field_component(DM da, Vec U, PetscInt c, DM da1, Vec q) {
   DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm);
   PetscScalar ****u;
   DMDAVecGetArrayDOF(da, U, &u);
-  const PetscScalar ***qa;
-  DMDAVecGetArrayRead(da1, q, &qa);
   for (PetscInt k = zs; k < zs + zm; k++)
     for (PetscInt j = ys; j < ys + ym; j++)
       for (PetscInt i = xs; i < xs + xm; i++)
-        u[k][j][i][c] = qa[k][j][i];
-  DMDAVecRestoreArrayRead(da1, q, &qa);
+        u[k][j][i][c] = q.data[blk_idx(q, i, j, k)];
   DMDAVecRestoreArrayDOF(da, U, &u);
 }
 
@@ -1519,7 +1503,7 @@ void Measurer::setupAnalyticalCoarsening(Vec *U) {
 
   for (PetscInt c = 0; c < Ndof; c++) {
     // Component c to rank 0, transformed and kept (spectrum c of coarse_ft)
-    get_field_component(da, *U, c, xf->dm1(), xf->scratch());
+    get_field_component(da, *U, c, xf->block());
     xf->forward();
     if (xf->root()) {
       if (!coarse_ft.host && !coarse_ft.on_device()) {
@@ -1578,7 +1562,7 @@ void Measurer::analyticalCoarsenedField(double tau, Vec *out) {
 
     // Back to real space, distributed, into component c of out
     xf->inverse_to_scratch(w);
-    set_field_component(da, *out, c, xf->dm1(), xf->scratch());
+    set_field_component(da, *out, c, xf->block());
   }
 }
 
@@ -1882,7 +1866,7 @@ static void kick_twist_kokkos(const double *u, double *T, size_t N, int c) {
 // the device buffer dst (rank 0 only). Collective.
 void Measurer::kickGatherComponent(Vec *solution, PetscInt c, double *dst) {
   // Component c to rank 0 (all ranks take part), copied into dst there
-  get_field_component(model->domain, *solution, c, xf->dm1(), xf->scratch());
+  get_field_component(model->domain, *solution, c, xf->block());
 #ifdef SFGPU_CUFFT
   xf->gather_to(dst);
 #else
@@ -1927,7 +1911,7 @@ void Measurer::bandLimitCharges(Vec *solution, double kmax) {
   for (int c = 0; c < 6; c++) {
     // Charge c to rank 0 and its spectrum
     const PetscInt comp = ModelAData::OffsetA + c;
-    get_field_component(da, *solution, comp, xf->dm1(), xf->scratch());
+    get_field_component(da, *solution, comp, xf->block());
     const Transform3D::Spectrum ft = xf->forward();
 
     // Drop |k| >= kmax (rank 0), transform back and return to the solution
@@ -1940,7 +1924,7 @@ void Measurer::bandLimitCharges(Vec *solution, double kmax) {
       kick_bandlimit_kokkos(ft.dev, w.dev, N, kmax);
     }
     xf->inverse_to_scratch(w);
-    set_field_component(da, *solution, comp, xf->dm1(), xf->scratch());
+    set_field_component(da, *solution, comp, xf->block());
   }
 #endif
 }

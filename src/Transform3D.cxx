@@ -1,32 +1,118 @@
 #include "Transform3D.h"
 
 #include <algorithm>
+#include <climits>
 #include <stdexcept>
 
 #ifdef SFGPU_KOKKOS
 #include <Kokkos_Core.hpp>
 #endif
 
+#ifdef SFGPU_CUFFT
+// PETSc's -use_gpu_aware_mpi setting (declared in a private PETSc header)
+PETSC_EXTERN PetscBool use_gpu_aware_mpi;
+#endif
+
+// -----------------------------------------------------------------------
+// Pack and unpack between a block (x fastest over its box) and the natural
+// order of the full volume. Free functions: nvcc does not allow lambdas in
+// private member functions.
+// -----------------------------------------------------------------------
+
+#ifdef SFGPU_KOKKOS
+static void unpack_kokkos(const double *blk, const PetscInt *box, PetscInt N,
+                          double *vol) {
+  const size_t xs = box[0], ys = box[1], zs = box[2];
+  const size_t xm = box[3], ym = box[4], zm = box[5];
+  const size_t nN = N;
+  Kokkos::parallel_for(
+      "T3DUnpack", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, xm * ym * zm),
+      KOKKOS_LAMBDA(size_t n) {
+        const size_t i = n % xm, j = (n / xm) % ym, k = n / (xm * ym);
+        vol[((zs + k) * nN + ys + j) * nN + xs + i] = blk[n];
+      });
+  Kokkos::fence();
+}
+
+static void pack_kokkos(const double *vol, const PetscInt *box, PetscInt N,
+                        double *blk) {
+  const size_t xs = box[0], ys = box[1], zs = box[2];
+  const size_t xm = box[3], ym = box[4], zm = box[5];
+  const size_t nN = N;
+  Kokkos::parallel_for(
+      "T3DPack", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, xm * ym * zm),
+      KOKKOS_LAMBDA(size_t n) {
+        const size_t i = n % xm, j = (n / xm) % ym, k = n / (xm * ym);
+        blk[n] = vol[((zs + k) * nN + ys + j) * nN + xs + i];
+      });
+  Kokkos::fence();
+}
+#endif
+
+static void unpack_host(const double *blk, const PetscInt *box, PetscInt N,
+                        double *vol) {
+  const size_t xs = box[0], ys = box[1], zs = box[2];
+  const size_t xm = box[3], ym = box[4], zm = box[5];
+  size_t n = 0;
+  for (size_t k = 0; k < zm; k++)
+    for (size_t j = 0; j < ym; j++)
+      for (size_t i = 0; i < xm; i++)
+        vol[((zs + k) * N + ys + j) * N + xs + i] = blk[n++];
+}
+
+static void pack_host(const double *vol, const PetscInt *box, PetscInt N,
+                      double *blk) {
+  const size_t xs = box[0], ys = box[1], zs = box[2];
+  const size_t xm = box[3], ym = box[4], zm = box[5];
+  size_t n = 0;
+  for (size_t k = 0; k < zm; k++)
+    for (size_t j = 0; j < ym; j++)
+      for (size_t i = 0; i < xm; i++)
+        blk[n++] = vol[((zs + k) * N + ys + j) * N + xs + i];
+}
+
+static size_t box_size(const PetscInt *box) {
+  return static_cast<size_t>(box[3]) * box[4] * box[5];
+}
+
+// -----------------------------------------------------------------------
+
 Transform3D::Transform3D(DM da, PetscInt N) : N_(N) {
-  // A 1-dof DMDA with the same layout as the domain, and the same vector
-  // type (Kokkos vectors stay on the device)
-  VecType vtype;
-  DMDACreateCompatibleDMDA(da, 1, &da1_);
-  DMGetVecType(da, &vtype);
-  DMSetVecType(da1_, vtype);
-  DMCreateGlobalVector(da1_, &qglob_);
-
-  // With more than one rank: natural ordering and the scatter to rank 0
-  PetscMPIInt size;
-  MPI_Comm_size(PETSC_COMM_WORLD, &size);
   MPI_Comm_rank(PETSC_COMM_WORLD, &rank_);
-  if (size > 1) {
-    DMDACreateNaturalVector(da1_, &qnat_);
-    VecScatterCreateToZero(qnat_, &toZero_, &qseq_);
-  }
+  MPI_Comm_size(PETSC_COMM_WORLD, &size_);
 
-  // The plans live on rank 0 and are made on first use
+  // Kokkos memory if the domain has Kokkos vectors; on the GPU with cuFFT
+  VecType vtype;
+  DMGetVecType(da, &vtype);
+  PetscBool kok = PETSC_FALSE;
+  PetscStrbeginswith(vtype, VECKOKKOS, &kok);
+  block_.kokkos = kok;
+#ifdef SFGPU_CUFFT
+  device_ = kok;
+#endif
+
+  // This rank's owned box and its array
+  DMDAGetCorners(da, &block_.xs, &block_.ys, &block_.zs, &block_.xm,
+                 &block_.ym, &block_.zm);
+  if (block_.size() > static_cast<size_t>(INT_MAX)) {
+    throw std::runtime_error("Transform3D: block too large for one MPI message");
+  }
+  block_.data = alloc_doubles(block_.size());
+
+  // Every rank's box on rank 0
+  const PetscInt mine[6] = {block_.xs, block_.ys, block_.zs,
+                            block_.xm, block_.ym, block_.zm};
+  if (rank_ == 0) boxes_.resize(6 * size_);
+  MPI_Gather(mine, 6, MPIU_INT, rank_ == 0 ? boxes_.data() : nullptr, 6,
+             MPIU_INT, 0, PETSC_COMM_WORLD);
+
+  // Rank 0: the full volume (the block itself with one rank), one staging
+  // block for the others, and the plans (made on first use)
   if (rank_ == 0) {
+    size_t most = 0;
+    for (int r = 1; r < size_; r++) most = std::max(most, box_size(&boxes_[6 * r]));
+    natural_ = (size_ == 1) ? block_.data : alloc_doubles(nsites());
+    if (most > 0) staging_ = alloc_doubles(most);
     fft_ = std::make_unique<measurer_fft_3d>(N, N, N);
   }
 }
@@ -34,62 +120,148 @@ Transform3D::Transform3D(DM da, PetscInt N) : N_(N) {
 Transform3D::~Transform3D() {
   free_buffer(work_);
 
-  // PETSc objects
-  VecScatterDestroy(&toZero_);
-  VecDestroy(&qseq_);
-  VecDestroy(&qnat_);
-  VecDestroy(&qglob_);
-  DMDestroy(&da1_);
+  // Arrays (natural_ is the block with one rank)
+  if (natural_ != block_.data) free_doubles(natural_);
+  free_doubles(staging_);
+  free_doubles(block_.data);
 }
 
-// Scratch to rank 0 in natural ordering, idx = i + N j + N^2 k. With one rank
-// the global ordering of the DMDA already is the natural one.
-Vec Transform3D::gather() {
-  if (!toZero_) return qglob_;
-
-  // Natural ordering, then everything to rank 0
-  DMDAGlobalToNaturalBegin(da1_, qglob_, INSERT_VALUES, qnat_);
-  DMDAGlobalToNaturalEnd(da1_, qglob_, INSERT_VALUES, qnat_);
-  VecScatterBegin(toZero_, qnat_, qseq_, INSERT_VALUES, SCATTER_FORWARD);
-  VecScatterEnd(toZero_, qnat_, qseq_, INSERT_VALUES, SCATTER_FORWARD);
-  return qseq_;
+double *Transform3D::alloc_doubles(size_t n) const {
+#ifdef SFGPU_KOKKOS
+  if (block_.kokkos) {
+    auto *p = static_cast<double *>(
+        Kokkos::kokkos_malloc<Kokkos::DefaultExecutionSpace::memory_space>(
+            "Transform3D", n * sizeof(double)));
+    return p;
+  }
+#endif
+  return new double[n]();
 }
 
-// The full volume on rank 0 back into the distributed scratch vector
+void Transform3D::free_doubles(double *&p) const {
+  if (!p) return;
+#ifdef SFGPU_KOKKOS
+  if (block_.kokkos) {
+    Kokkos::kokkos_free<Kokkos::DefaultExecutionSpace::memory_space>(p);
+    p = nullptr;
+    return;
+  }
+#endif
+  delete[] p;
+  p = nullptr;
+}
+
+void Transform3D::send(const double *p, size_t n, int to) {
+  const int tag = 7301;
+
+  // Device pointer without GPU-aware MPI: through a host copy
+#ifdef SFGPU_CUFFT
+  if (device_ && !use_gpu_aware_mpi) {
+    bounce_.resize(n);
+    cudaMemcpy(bounce_.data(), p, n * sizeof(double), cudaMemcpyDeviceToHost);
+    MPI_Send(bounce_.data(), static_cast<int>(n), MPI_DOUBLE, to, tag,
+             PETSC_COMM_WORLD);
+    return;
+  }
+#endif
+  MPI_Send(p, static_cast<int>(n), MPI_DOUBLE, to, tag, PETSC_COMM_WORLD);
+}
+
+void Transform3D::recv(double *p, size_t n, int from) {
+  const int tag = 7301;
+
+  // Device pointer without GPU-aware MPI: through a host copy
+#ifdef SFGPU_CUFFT
+  if (device_ && !use_gpu_aware_mpi) {
+    bounce_.resize(n);
+    MPI_Recv(bounce_.data(), static_cast<int>(n), MPI_DOUBLE, from, tag,
+             PETSC_COMM_WORLD, MPI_STATUS_IGNORE);
+    cudaMemcpy(p, bounce_.data(), n * sizeof(double), cudaMemcpyHostToDevice);
+    return;
+  }
+#endif
+  MPI_Recv(p, static_cast<int>(n), MPI_DOUBLE, from, tag, PETSC_COMM_WORLD,
+           MPI_STATUS_IGNORE);
+}
+
+// The blocks to dst on rank 0 in natural order. With one rank the block is
+// already the natural volume.
+void Transform3D::gather_into(double *dst) {
+#ifdef SFGPU_KOKKOS
+  if (block_.kokkos) Kokkos::fence();
+#endif
+
+  // Other ranks: send the block
+  if (rank_ != 0) {
+    send(block_.data, block_.size(), 0);
+    return;
+  }
+
+  // Rank 0: own block, then each other rank's through the staging block
+  for (int r = 0; r < size_; r++) {
+    const PetscInt *box = &boxes_[6 * r];
+    const double *src = block_.data;
+    if (r > 0) {
+      recv(staging_, box_size(box), r);
+      src = staging_;
+    }
+    if (size_ == 1 && dst == block_.data) break;
+#ifdef SFGPU_KOKKOS
+    if (block_.kokkos) {
+      unpack_kokkos(src, box, N_, dst);
+      continue;
+    }
+#endif
+    unpack_host(src, box, N_, dst);
+  }
+}
+
+// natural_ on rank 0 back into the blocks
 void Transform3D::scatter_back() {
-  if (!toZero_) return;
+  if (size_ == 1) return;
+#ifdef SFGPU_KOKKOS
+  if (block_.kokkos) Kokkos::fence();
+#endif
 
-  // Rank 0 to natural ordering, then to the global ordering
-  VecScatterBegin(toZero_, qseq_, qnat_, INSERT_VALUES, SCATTER_REVERSE);
-  VecScatterEnd(toZero_, qseq_, qnat_, INSERT_VALUES, SCATTER_REVERSE);
-  DMDANaturalToGlobalBegin(da1_, qnat_, INSERT_VALUES, qglob_);
-  DMDANaturalToGlobalEnd(da1_, qnat_, INSERT_VALUES, qglob_);
+  // Other ranks: receive the block
+  if (rank_ != 0) {
+    recv(block_.data, block_.size(), 0);
+    return;
+  }
+
+  // Rank 0: each other rank's box through the staging block, then its own
+  for (int r = size_ - 1; r >= 0; r--) {
+    const PetscInt *box = &boxes_[6 * r];
+    double *dst = (r > 0) ? staging_ : block_.data;
+#ifdef SFGPU_KOKKOS
+    if (block_.kokkos) {
+      pack_kokkos(natural_, box, N_, dst);
+    } else
+#endif
+    {
+      pack_host(natural_, box, N_, dst);
+    }
+    if (r > 0) send(staging_, box_size(box), r);
+  }
 }
 
 Transform3D::Spectrum Transform3D::forward() {
 
   // Gather (collective); only rank 0 transforms
-  Vec qfull = gather();
+  gather_into(natural_);
   last_ = Spectrum();
   if (rank_ != 0) return last_;
 
   // Transform where the volume lives
-  const PetscScalar *q;
-  PetscMemType mtype;
-  VecGetArrayReadAndMemType(qfull, &q, &mtype);
 #ifdef SFGPU_CUFFT
-  if (PetscMemTypeDevice(mtype)) {
-    Kokkos::fence();
-    last_.dev = fft_->execute_device(q);
+  if (device_) {
+    last_.dev = fft_->execute_device(natural_);
     last_dev_ = true;
-  } else
-#endif
-  {
-    (void)mtype;
-    last_.host = fft_->execute_host(q);
-    last_dev_ = false;
+    return last_;
   }
-  VecRestoreArrayReadAndMemType(qfull, &q);
+#endif
+  last_.host = fft_->execute_host(natural_);
+  last_dev_ = false;
   return last_;
 }
 
@@ -156,29 +328,24 @@ Transform3D::Buffer Transform3D::work() {
 }
 
 void Transform3D::inverse_to_scratch(Buffer src) {
+
   // Inverse transform into the full volume on rank 0
   if (rank_ == 0) {
-    Vec qfull = toZero_ ? qseq_ : qglob_;
-    PetscScalar *q;
-    PetscMemType mtype;
-    VecGetArrayWriteAndMemType(qfull, &q, &mtype);
 #ifdef SFGPU_CUFFT
     if (src.on_device()) {
-      if (!PetscMemTypeDevice(mtype)) {
+      if (!device_) {
         throw std::runtime_error("Transform3D: spectrum on the device but the "
-                                 "scratch vector on the host");
+                                 "blocks on the host");
       }
-      fft_->execute_inverse_device(src.dev, q);
+      fft_->execute_inverse_device(src.dev, natural_);
     } else
 #endif
     {
-      (void)mtype;
-      fft_->execute_inverse_host(src.host, q);
+      fft_->execute_inverse_host(src.host, natural_);
     }
-    VecRestoreArrayWriteAndMemType(qfull, &q);
   }
 
-  // Back to the distributed scratch vector
+  // Back to the blocks
   scatter_back();
 }
 
@@ -188,21 +355,18 @@ void Transform3D::inverse(cufftDoubleComplex *src, double *d_volume) {
 }
 
 void Transform3D::gather_to(double *d_dst) {
-
-  // Gather (collective); only rank 0 copies
-  Vec qfull = gather();
-  if (rank_ != 0) return;
-
-  // Copy the full volume into the device buffer
-  const PetscScalar *q;
-  PetscMemType mtype;
-  VecGetArrayReadAndMemType(qfull, &q, &mtype);
-  if (!PetscMemTypeDevice(mtype)) {
+  if (!device_) {
     throw std::runtime_error("Transform3D::gather_to: the field is not on the "
                              "device");
   }
-  Kokkos::fence();
-  cudaMemcpy(d_dst, q, nsites() * sizeof(double), cudaMemcpyDeviceToDevice);
-  VecRestoreArrayReadAndMemType(qfull, &q);
+
+  // Gather straight into dst; with one rank copy the block
+  if (size_ == 1) {
+    Kokkos::fence();
+    cudaMemcpy(d_dst, block_.data, nsites() * sizeof(double),
+               cudaMemcpyDeviceToDevice);
+    return;
+  }
+  gather_into(d_dst);
 }
 #endif
