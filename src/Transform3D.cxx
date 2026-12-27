@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
 #include <stdexcept>
 
 #ifdef SFGPU_KOKKOS
 #include <Kokkos_Core.hpp>
+
 #endif
 
 #ifdef SFGPU_CUFFT
@@ -77,7 +79,8 @@ static size_t box_size(const PetscInt *box) {
 
 // -----------------------------------------------------------------------
 
-Transform3D::Transform3D(DM da, PetscInt N) : N_(N) {
+Transform3D::Transform3D(DM da, PetscInt N, Backend backend)
+    : N_(N), backend_(backend) {
   MPI_Comm_rank(PETSC_COMM_WORLD, &rank_);
   MPI_Comm_size(PETSC_COMM_WORLD, &size_);
 
@@ -106,6 +109,13 @@ Transform3D::Transform3D(DM da, PetscInt N) : N_(N) {
   MPI_Gather(mine, 6, MPIU_INT, rank_ == 0 ? boxes_.data() : nullptr, 6,
              MPIU_INT, 0, PETSC_COMM_WORLD);
 
+  // cuFFTMp: the plan and its buffer on every rank; each rank holds the
+  // full spectrum over its own box
+  if (backend_ == Backend::CufftMp) {
+    mp_setup();
+    return;
+  }
+
   // Rank 0: the full volume (the block itself with one rank), one staging
   // block for the others, and the plans (made on first use)
   if (rank_ == 0) {
@@ -123,6 +133,12 @@ Transform3D::Transform3D(DM da, PetscInt N) : N_(N) {
 
 Transform3D::~Transform3D() {
   free_buffer(work_);
+
+  // cuFFTMp buffer and plan
+#ifdef SFGPU_CUFFTMP
+  if (mp_desc_) cufftXtFree(mp_desc_);
+  if (mp_plan_) cufftDestroy(mp_plan_);
+#endif
 
   // Arrays (natural_ is the block with one rank)
   if (natural_ != block_.data) free_doubles(natural_);
@@ -250,6 +266,7 @@ void Transform3D::scatter_back() {
 }
 
 Transform3D::Spectrum Transform3D::forward() {
+  if (backend_ == Backend::CufftMp) return mp_forward();
 
   // Gather (collective); only rank 0 transforms
   gather_into(natural_);
@@ -272,6 +289,7 @@ Transform3D::Spectrum Transform3D::forward() {
 
 #ifdef SFGPU_CUFFT
 Transform3D::Spectrum Transform3D::forward(const double *d_volume) {
+  need_full_volumes("forward(volume)");
 
   // The volume is already on rank 0's GPU: transform only
   last_ = Spectrum();
@@ -332,6 +350,10 @@ Transform3D::Buffer Transform3D::work() {
 }
 
 void Transform3D::inverse_to_scratch(Buffer src) {
+  if (backend_ == Backend::CufftMp) {
+    mp_inverse(src);
+    return;
+  }
 
   // Inverse transform into the full volume on rank 0
   if (rank_ == 0) {
@@ -355,10 +377,12 @@ void Transform3D::inverse_to_scratch(Buffer src) {
 
 #ifdef SFGPU_CUFFT
 void Transform3D::inverse(cufftDoubleComplex *src, double *d_volume) {
+  need_full_volumes("inverse(volume)");
   fft_->execute_inverse_device(src, d_volume);
 }
 
 void Transform3D::gather_to(double *d_dst) {
+  need_full_volumes("gather_to");
   if (!device_) {
     throw std::runtime_error("Transform3D::gather_to: the field is not on the "
                              "device");
@@ -374,3 +398,120 @@ void Transform3D::gather_to(double *d_dst) {
   gather_into(d_dst);
 }
 #endif
+
+// -----------------------------------------------------------------------
+// cuFFTMp backend
+// -----------------------------------------------------------------------
+
+void Transform3D::need_full_volumes(const char *what) const {
+  if (backend_ == Backend::Gather) return;
+  throw std::runtime_error(std::string("Transform3D::") + what +
+                           ": full volumes on rank 0 need fft_backend "
+                           "\"gather\" (the charge kick uses them)");
+}
+
+#ifdef SFGPU_CUFFTMP
+#define MP_CHECK(x)                                                            \
+  do {                                                                         \
+    const cufftResult r_ = (x);                                                \
+    if (r_ != CUFFT_SUCCESS) {                                                 \
+      throw std::runtime_error("cuFFTMp: " #x " failed with " +                \
+                               std::to_string(static_cast<int>(r_)));          \
+    }                                                                          \
+  } while (0)
+
+// block (real) into the complex buffer, imaginary part 0
+static void mp_copy_in(const double *blk, cufftDoubleComplex *buf, size_t n) {
+  Kokkos::parallel_for(
+      "MpCopyIn", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, n),
+      KOKKOS_LAMBDA(size_t i) {
+        buf[i].x = blk[i];
+        buf[i].y = 0.;
+      });
+  Kokkos::fence();
+}
+
+// Real part of the complex buffer into the block
+static void mp_copy_out(const cufftDoubleComplex *buf, double *blk, size_t n) {
+  Kokkos::parallel_for(
+      "MpCopyOut", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, n),
+      KOKKOS_LAMBDA(size_t i) { blk[i] = buf[i].x; });
+  Kokkos::fence();
+}
+#endif
+
+void Transform3D::mp_setup() {
+#ifndef SFGPU_CUFFTMP
+  throw std::runtime_error("fft_backend \"cufftmp\" needs a build with "
+                           "SFGPU_CUFFTMP=ON");
+#else
+  if (!device_) {
+    throw std::runtime_error("fft_backend \"cufftmp\" needs Kokkos vectors "
+                             "on the GPU (-dm_vec_type kokkos)");
+  }
+
+  // The DMDA box as input and output distribution; cuFFT dims are C order
+  // (slowest first) {z, y, x}, the DMDA order, x fastest in the block
+  long long lo[3] = {block_.zs, block_.ys, block_.xs};
+  long long hi[3] = {block_.zs + block_.zm, block_.ys + block_.ym,
+                     block_.xs + block_.xm};
+  long long st[3] = {static_cast<long long>(block_.ym) * block_.xm,
+                     static_cast<long long>(block_.xm), 1};
+
+  // Plan: Z2Z on PETSc's communicator, made once
+  mp_comm_ = PETSC_COMM_WORLD;
+  size_t work = 0;
+  MP_CHECK(cufftCreate(&mp_plan_));
+  MP_CHECK(cufftMpAttachComm(mp_plan_, CUFFT_COMM_MPI, &mp_comm_));
+  MP_CHECK(cufftXtSetDistribution(mp_plan_, 3, lo, hi, lo, hi, st, st));
+  MP_CHECK(cufftMakePlan3d(mp_plan_, static_cast<int>(N_), static_cast<int>(N_),
+                           static_cast<int>(N_), CUFFT_Z2Z, &work));
+
+  // One NVSHMEM buffer for this rank's box, reused by every transform
+  MP_CHECK(cufftXtMalloc(mp_plan_, &mp_desc_,
+                         CUFFT_XT_FORMAT_DISTRIBUTED_INPUT));
+  mp_buf_ = static_cast<cufftDoubleComplex *>(mp_desc_->descriptor->data[0]);
+
+  // This rank's modes: the full spectrum over its own box
+  box_.N = static_cast<int>(N_);
+  box_.lo[0] = static_cast<int>(block_.xs);
+  box_.lo[1] = static_cast<int>(block_.ys);
+  box_.lo[2] = static_cast<int>(block_.zs);
+  box_.n[0] = static_cast<int>(block_.xm);
+  box_.n[1] = static_cast<int>(block_.ym);
+  box_.n[2] = static_cast<int>(block_.zm);
+  box_.half = false;
+#endif
+}
+
+Transform3D::Spectrum Transform3D::mp_forward() {
+#ifndef SFGPU_CUFFTMP
+  throw std::runtime_error("cuFFTMp backend not built");
+#else
+  // Block into the buffer, transform in place (collective)
+  mp_copy_in(block_.data, mp_buf_, block_.size());
+  MP_CHECK(cufftXtExecDescriptor(mp_plan_, mp_desc_, mp_desc_, CUFFT_FORWARD));
+  cudaDeviceSynchronize();
+
+  // The spectrum is the buffer, valid until the next transform
+  last_ = Spectrum();
+  last_.box = box_;
+  last_.dev = mp_buf_;
+  last_dev_ = true;
+  return last_;
+#endif
+}
+
+void Transform3D::mp_inverse(Buffer src) {
+#ifndef SFGPU_CUFFTMP
+  (void)src;
+  throw std::runtime_error("cuFFTMp backend not built");
+#else
+  // src into the buffer, inverse in place (collective), real part back
+  cudaMemcpy(mp_buf_, src.dev, box_.size() * sizeof(cufftDoubleComplex),
+             cudaMemcpyDeviceToDevice);
+  MP_CHECK(cufftXtExecDescriptor(mp_plan_, mp_desc_, mp_desc_, CUFFT_INVERSE));
+  cudaDeviceSynchronize();
+  mp_copy_out(mp_buf_, block_.data, block_.size());
+#endif
+}

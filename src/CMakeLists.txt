@@ -57,7 +57,34 @@ if(SFGPU_KOKKOS)
         target_compile_options(modelg PUBLIC -fmad=false)
         # cuFFT for GPU-accelerated 3D FFTs (topological charge measurement)
         find_package(CUDAToolkit REQUIRED)
-        target_link_libraries(modelg PUBLIC CUDA::cufft)
+        if(NOT SFGPU_CUFFTMP)
+            target_link_libraries(modelg PUBLIC CUDA::cufft)
+        endif()
         target_compile_definitions(modelg PUBLIC SFGPU_CUFFT)
+
+        # cuFFTMp and NVSHMEM from the NVIDIA HPC SDK. The cufftmp headers
+        # go before the toolkit's cufft.h (cufftMp.h checks the version),
+        # and libcufftMp replaces libcufft (it exports the same symbols, so
+        # linking both could mix the two libraries' plan objects).
+        if(SFGPU_CUFFTMP)
+            set(NVHPC_ROOT /opt/nvidia/hpc_sdk/Linux_x86_64/26.5
+                CACHE PATH "NVIDIA HPC SDK root (cuFFTMp, NVSHMEM)")
+            set(NVHPC_CUDA_VER 13.2 CACHE STRING "CUDA version inside the HPC SDK")
+            set(CUFFTMP_ROOT ${NVHPC_ROOT}/math_libs/${NVHPC_CUDA_VER}/targets/x86_64-linux)
+            set(NVSHMEM_ROOT ${NVHPC_ROOT}/comm_libs/${NVHPC_CUDA_VER}/nvshmem)
+            target_include_directories(modelg BEFORE PUBLIC ${CUFFTMP_ROOT}/include/cufftmp)
+            target_include_directories(modelg PUBLIC ${NVSHMEM_ROOT}/include)
+            target_link_libraries(modelg PUBLIC ${CUFFTMP_ROOT}/lib/libcufftMp.so
+                                  ${NVSHMEM_ROOT}/lib/libnvshmem_host.so)
+            target_compile_definitions(modelg PUBLIC SFGPU_CUFFTMP)
+            set_target_properties(modelg PROPERTIES INSTALL_RPATH
+                                  "${CUFFTMP_ROOT}/lib;${NVSHMEM_ROOT}/lib")
+            set(CMAKE_BUILD_RPATH "${CUFFTMP_ROOT}/lib;${NVSHMEM_ROOT}/lib" PARENT_SCOPE)
+            message(STATUS "cuFFTMp backend: ${CUFFTMP_ROOT}")
+        endif()
     endif()
+endif()
+
+if(SFGPU_CUFFTMP AND NOT (SFGPU_KOKKOS AND Kokkos_ENABLE_CUDA))
+    message(FATAL_ERROR "SFGPU_CUFFTMP needs SFGPU_KOKKOS with CUDA")
 endif()

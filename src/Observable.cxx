@@ -102,6 +102,11 @@ MeasureContext::MeasureContext(ModelA *m)
 }
 
 Transform3D &MeasureContext::fft() {
-  if (!fft_) fft_ = std::make_unique<Transform3D>(model->domain, N);
+  if (!fft_) {
+    const auto backend = model->data.ahandler.fft_backend == "cufftmp"
+                             ? Transform3D::Backend::CufftMp
+                             : Transform3D::Backend::Gather;
+    fft_ = std::make_unique<Transform3D>(model->domain, N, backend);
+  }
   return *fft_;
 }

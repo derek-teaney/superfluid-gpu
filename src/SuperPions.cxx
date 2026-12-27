@@ -26,6 +26,10 @@
 #include "TopCharge.h"
 #include "measurer.h"
 
+#ifdef SFGPU_CUFFT
+#include <cuda_runtime.h>
+#endif
+
 void initialize_event(const int &ievent, ModelA *const model,
                       nlohmann::json &inputs) {
   const auto &ahandler = model->data.ahandler;
@@ -272,6 +276,20 @@ void Run(nlohmann::json &inputs) {
 }
 
 int main(int argc, char **argv) {
+
+  // Select this rank's GPU before MPI and PETSc start, so that Cray MPICH's
+  // GPU layer opens its CUDA context on the same device as Kokkos, not on
+  // GPU 0 (which otherwise carries an extra 1.3 GB context per rank). Only
+  // when the rank sees several GPUs (srun --gpu-bind=none).
+#ifdef SFGPU_CUFFT
+  {
+    const char *lid = std::getenv("SLURM_LOCALID");
+    int ndev = 0;
+    if (lid && cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 1) {
+      cudaSetDevice(std::atoi(lid) % ndev);
+    }
+  }
+#endif
 
   // Initialization of PETSc universe
   PetscErrorCode ierr;

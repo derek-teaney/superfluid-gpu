@@ -25,6 +25,16 @@
 // cuFFT build, where the transform is cuFFT), otherwise everything is on the
 // host with FFTW. Spectrum says which.
 //
+// Backends: Gather (above; the default, and the only one on the host) or
+// CufftMp (build option SFGPU_CUFFTMP, input fft_backend = "cufftmp"): one
+// distributed complex-to-complex cuFFTMp transform over the GPUs, whose
+// input and output distributions are the DMDA's own boxes, so every rank
+// holds the full spectrum (half = false) over its own box of modes and
+// nothing is gathered. The block is copied into one NVSHMEM buffer (real
+// part; imaginary part 0), transformed in place, and read from there. The
+// inverse takes the real part. Full-volume calls (forward(const double *),
+// inverse(), gather_to(), used by the charge kick) need the Gather backend.
+//
 // Collective calls (all ranks): forward(), inverse_to_scratch(),
 // gather_to(). keep(), work() and alloc() act on this rank's box (empty off
 // rank 0). Rank-0 calls: forward(const double *), inverse().
@@ -40,6 +50,9 @@
 #include <memory>
 #include <vector>
 
+#ifdef SFGPU_CUFFTMP
+#include <cufftMp.h>
+#endif
 #ifdef SFGPU_CUFFT
 #include <cufft.h>
 #endif
@@ -78,7 +91,9 @@ public:
     size_t size() const { return static_cast<size_t>(xm) * ym * zm; }
   };
 
-  Transform3D(DM da, PetscInt N);
+  enum class Backend { Gather, CufftMp };
+
+  Transform3D(DM da, PetscInt N, Backend backend = Backend::Gather);
   ~Transform3D();
   Transform3D(const Transform3D &) = delete;
   Transform3D &operator=(const Transform3D &) = delete;
@@ -93,6 +108,11 @@ public:
 
   // Whether the spectra are in device memory (on every rank)
   bool device() const { return device_; }
+
+  // The backend, and whether full volumes on rank 0 are available (the
+  // calls the charge kick needs)
+  Backend backend() const { return backend_; }
+  bool full_volumes() const { return backend_ == Backend::Gather; }
 
   // This rank's block, which the caller fills
   const Block &block() const { return block_; }
@@ -152,7 +172,14 @@ private:
   void send(const double *p, size_t n, int to);
   void recv(double *p, size_t n, int from);
 
+  // cuFFTMp: forward and inverse in place on this rank's box
+  void mp_setup();
+  Spectrum mp_forward();
+  void mp_inverse(Buffer src);
+  void need_full_volumes(const char *what) const;
+
   PetscInt N_;
+  Backend backend_ = Backend::Gather;
   PetscMPIInt rank_ = 0;
   PetscMPIInt size_ = 1;
   bool device_ = false;              // block and volume on the GPU (cuFFT)
@@ -167,6 +194,15 @@ private:
   bool last_dev_ = false;
   Buffer work_;
   std::vector<std::complex<double>> work_host_;
+
+#ifdef SFGPU_CUFFTMP
+  // cuFFTMp: the plan (Z2Z, made once) and its NVSHMEM buffer, this rank's
+  // box of complex values
+  MPI_Comm mp_comm_ = MPI_COMM_NULL;
+  cufftHandle mp_plan_ = 0;
+  cudaLibXtDesc *mp_desc_ = nullptr;
+  cufftDoubleComplex *mp_buf_ = nullptr;
+#endif
 };
 
 #endif

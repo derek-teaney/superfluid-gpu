@@ -136,6 +136,10 @@ struct ModelAHandlerData {
   // phi, the three stored axial and the three stored vector charges, and the
   // like-index axial-vector cross term (fixed_* datasets)
   bool fixed_frame_spectra = false;
+  // Backend of the 3D transforms of the measurements: "gather" (the blocks
+  // to rank 0, one transform there) or "cufftmp" (distributed over the GPUs,
+  // needs a build with SFGPU_CUFFTMP)
+  std::string fft_backend = "gather";
   int writeFrequency = -1;
   bool compute_energy = false;
   // Local spin direction n = phi/|phi| at every measurement: volume averages
@@ -201,6 +205,11 @@ struct ModelAHandlerData {
     vector_spectra = params.value("vector_spectra", vector_spectra);
     fixed_frame_spectra =
         params.value("fixed_frame_spectra", fixed_frame_spectra);
+    fft_backend = params.value("fft_backend", fft_backend);
+    if (fft_backend != "gather" && fft_backend != "cufftmp") {
+      throw std::runtime_error("fft_backend must be \"gather\" or "
+                               "\"cufftmp\", not \"" + fft_backend + "\"");
+    }
     writeFrequency = params.value("writeFrequency", writeFrequency);
     compute_energy = params.value("compute_energy", compute_energy);
     measure_nmoments = params.value("measure_nmoments", measure_nmoments);
@@ -266,6 +275,7 @@ struct ModelAHandlerData {
                 (vector_spectra ? "true" : "false"));
     PetscPrintf(PETSC_COMM_WORLD, "fixed_frame_spectra = %s\n",
                 (fixed_frame_spectra ? "true" : "false"));
+    PetscPrintf(PETSC_COMM_WORLD, "fft_backend = %s\n", fft_backend.c_str());
     PetscPrintf(PETSC_COMM_WORLD, "writeFrequency = %d\n", writeFrequency);
     PetscPrintf(PETSC_COMM_WORLD, "compute_energy = %s\n",
                 (compute_energy ? "true" : "false"));

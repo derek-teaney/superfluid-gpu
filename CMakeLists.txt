@@ -32,6 +32,11 @@ project(ModelG VERSION 1.0 LANGUAGES CXX)
 # its own directory, e.g. cmake -B build-gpu -DSFGPU_KOKKOS=ON
 option(SFGPU_KOKKOS "Build with Kokkos (GPU) support" OFF)
 
+# Distributed 3D transforms of the measurements with cuFFTMp (NVSHMEM), as an
+# alternative to the gather to rank 0; selected at run time with the input
+# fft_backend = "cufftmp". Needs SFGPU_KOKKOS with CUDA. See README.md.
+option(SFGPU_CUFFTMP "Build the cuFFTMp backend of the measurement transforms" OFF)
+
 # Enforce C++17 (C++20 for Kokkos 5) and optimization
 if(SFGPU_KOKKOS)
     set(CMAKE_CXX_STANDARD 20)
