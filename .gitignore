@@ -12,3 +12,4 @@ __pycache__/
 build-cpu/
 *.log
 .clangd
+build-*/

@@ -1,0 +1,46 @@
+{
+ "NX": 64,
+ "finaltime": 50.0,
+ "initialtime": 0,
+ "deltat": 0.5,
+ "H": 0.004,
+ "chi": 5.0,
+ "gamma": 0.25,
+ "diffusion": 0.08333333333333333,
+ "evolverType": "SuperSplitStep",
+ "SuperSplitStep": {
+  "step_sequence": "ABBBBBB"
+ },
+ "seed": 20261227,
+ "outputfiletag": "ref_N0064_analytical",
+ "saveFrequency": 2,
+ "writeFrequency": -1,
+ "initialization": "randomspins-gaussiancharges",
+ "eventmode": true,
+ "nevents": 1,
+ "f2_constant": 5.0,
+ "compute_energy": true,
+ "measure_nmoments": true,
+ "n0_histogram_bins": 50,
+ "measure_n0relation": true,
+ "saveFrequencyFields": 10,
+ "vector_spectra": true,
+ "saveFrequencyTopcharge": 10,
+ "charge_amplitude": 0.01,
+ "charge_kick": "gaussian",
+ "charge_kick_kmax": 1.0,
+ "saveFrequencyKick": 10,
+ "kick_twist": true,
+ "kick_flow_l2": [
+  1.0,
+  4.0
+ ],
+ "coarsening_settings": {
+  "time_start_coarsening": [
+   20.0
+  ],
+  "NCoarsenSpectra": 4,
+  "preserve_norm": false,
+  "analytical_coarsening": true
+ }
+}
