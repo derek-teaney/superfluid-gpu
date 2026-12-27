@@ -17,9 +17,14 @@
 #include "gitversion.h"
 #include "initialize.h"
 
-// Measurer, where the Petsc are included
+// Measurer and the observables, where the Petsc are included
+#include "ChargeKick.h"
+#include "Coarsening.h"
+#include "FieldSpectra.h"
+#include "FixedFrameSpectra.h"
+#include "SitePass.h"
+#include "TopCharge.h"
 #include "measurer.h"
-#include "measurer_output.h"
 
 void initialize_event(const int &ievent, ModelA *const model,
                       nlohmann::json &inputs) {
@@ -102,73 +107,6 @@ void initialize_event(const int &ievent, ModelA *const model,
   }
 }
 
-// One coarsening, started from the current solution at the entry t_s of
-// time_start_coarsening: duplicate the solution, apply pure diffusion to the
-// copy, and measure field spectra at log-spaced diffusion times
-// (ModelAData::coarsening_times). The solution itself is not changed.
-static void run_coarsening(double t_s, ModelA *const model, Measurer &measurer,
-                           measurer_output_fasthdf5 *measurer_output,
-                           int rank) {
-  const auto &ahandler = model->data.ahandler;
-  const auto &atime = model->data.atime;
-
-  // Largest diffusion substep: max(Gamma, D) * hmax = 1/24. Each lattice
-  // mode is multiplied by 1 - Gamma h khat^2 with khat^2 <= 12, so
-  // Gamma h < 1/12 keeps every mode from changing sign; this is half
-  // of that bound.
-  const auto &coeff = model->data.acoefficients;
-  const double hmax = 1. / (24. * std::max(coeff.Gamma(), coeff.D()));
-  double kGamma = 0.;
-  const std::vector<double> tau_meas =
-      model->data.coarsening_times(t_s, &kGamma);
-  PetscPrintf(PETSC_COMM_WORLD,
-              "Coarsening: t_start = %g, starting at t = %g, k_Gamma = %g, "
-              "%zu spectra at diffusion times %g ... %g, %s, %s\n",
-              t_s, (double)atime.t(), kGamma, tau_meas.size(),
-              tau_meas.front(), tau_meas.back(),
-              ahandler.preserve_norm_coarsening
-                  ? "on the sphere (|phi| = f)"
-                  : "simple dissipation (|phi| free)",
-              ahandler.analytical_coarsening
-                  ? "exact in Fourier space"
-                  : ("substeps <= " + std::to_string(hmax)).c_str());
-
-  Vec sol_coarse;
-  VecDuplicate(model->solution, &sol_coarse);
-  VecCopy(model->solution, sol_coarse);
-  ModelGExplicitDiffusionStep diffuser(*model);
-  if (ahandler.analytical_coarsening) {
-    measurer.setupAnalyticalCoarsening(&model->solution);
-  }
-
-  // Diffuse from one readout time to the next in equal substeps of at most
-  // hmax, so every spectrum is taken exactly at its tau. Or, with
-  // analytical_coarsening, diffuse exactly from tau = 0 to each tau.
-  double tau = 0.;
-  for (const double tau_next : tau_meas) {
-    const double span = tau_next - tau;
-    if (ahandler.analytical_coarsening) {
-      measurer.analyticalCoarsenedField(tau_next, &sol_coarse);
-    } else if (span > 0.) {
-      const int nstep =
-          std::max(1, static_cast<int>(std::ceil(span / hmax - 1e-9)));
-      for (int istep = 0; istep < nstep; istep++) {
-        diffuser.step_on(span / nstep, sol_coarse,
-                         ahandler.preserve_norm_coarsening);
-      }
-    }
-    tau = tau_next;
-    measurer.measure_field_spectra(&sol_coarse);
-    if (rank == 0) {
-      measurer_output->save_coarsening();
-      measurer_output->save_coarsening_time(tau, tau / atime.dt(), t_s);
-    }
-  }
-  measurer.finalizeAnalyticalCoarsening();
-  VecDestroy(&sol_coarse);
-  PetscPrintf(PETSC_COMM_WORLD, "Coarsening: t_start = %g done\n", t_s);
-}
-
 void run_event(const int &ievent, ModelA *const model, Stepper *const step,
                nlohmann::json &inputs) {
 
@@ -193,20 +131,29 @@ void run_event(const int &ievent, ModelA *const model, Stepper *const step,
   } else {
     filename = ahandler.outputfiletag + ".h5";
   }
-  PetscFileMode file_access = FILE_MODE_WRITE;
-  // Open the file and create the measurement object
-  Measurer measurer(model);
 
-  // Creat the measurer output object, which will write the measurements
-  // to the h5 file.
+  // The output file (open on rank 0) and the measurements, each with its
+  // cadence in steps. The field-spectra, topological-charge and coarsening
+  // datasets are always created (empty if off), as in the file layout so far.
   int rank = -1;
   MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
-  std::unique_ptr<measurer_output_fasthdf5> measurer_output;
-  if (rank == 0) {
-    measurer_output = std::make_unique<measurer_output_fasthdf5>(
-        &measurer, filename, file_access);
-    measurer_output->write_attribute("code_commit", gitversion);
+  Output out(filename, rank == 0);
+  out.write_attribute("code_commit", gitversion);
+  Measurer measurer(model, out);
+  measurer.add(std::make_unique<SitePass>(), ahandler.saveFrequency);
+  if (ahandler.saveFrequencyKick > 0) {
+    measurer.add(
+        std::make_unique<ChargeKick>(inputs.value("charge_amplitude", 1.)),
+        ahandler.saveFrequencyKick);
   }
+  measurer.add(std::make_unique<TopCharge>(), ahandler.saveFrequencyTopcharge);
+  measurer.add(std::make_unique<FieldSpectra>(), ahandler.saveFrequencyFields);
+  if (ahandler.fixed_frame_spectra) {
+    measurer.add(std::make_unique<FixedFrameSpectra>(),
+                 ahandler.saveFrequencyFields);
+  }
+  Coarsening coarsening;
+  coarsening.setup(measurer.context(), out);
 
   // With -profile_refcopy, time one VecCopy of the solution per step. It moves
   // the same volume as the owned-block copy in DMGlobalToLocal, as a
@@ -219,15 +166,11 @@ void run_event(const int &ievent, ModelA *const model, Stepper *const step,
     VecDuplicate(model->solution, &refvec);
   }
 
-  // Charge kick: optional band limit of the initial charges, then keep them
-  // (divided by charge_amplitude)
+  // Charge kick: optional band limit of the initial charges (the kick keeps
+  // them, divided by charge_amplitude, at its first measurement)
   const double kick_kmax = inputs.value("charge_kick_kmax", -1.);
   if (kick_kmax > 0.) {
-    measurer.bandLimitCharges(&model->solution, kick_kmax);
-  }
-  if (ahandler.saveFrequencyKick > 0) {
-    measurer.setupChargeKick(&model->solution,
-                             inputs.value("charge_amplitude", 1.));
+    band_limit_charges(measurer.context(), &model->solution, kick_kmax);
   }
 
   // Start the loop
@@ -235,72 +178,27 @@ void run_event(const int &ievent, ModelA *const model, Stepper *const step,
   const double tiny = 1.e-10;
   while (atime.t() < atime.tfinal() - tiny) {
 
-    // measure the solution every saveFrequency
+    // The measurements due at this step
+    PetscLogStagePush(prof.measure_stage);
+    PetscLogEventBegin(measurements, 0, 0, 0, 0);
+    measurer.run(steps, model->solution);
     if (steps % ahandler.saveFrequency == 0) {
-      PetscLogStagePush(prof.measure_stage);
-      PetscLogEventBegin(measurements, 0, 0, 0, 0);
-      measurer.measure(&model->solution);
-      if (rank == 0) {
-        measurer_output->save();
-      }
       PetscPrintf(PETSC_COMM_WORLD,
                   "Event/Timestep %d/%d: step size = %g, time = %g, final = "
                   "%g\n",
                   ahandler.current_event, steps, (double)atime.dt(),
                   (double)atime.t(), (double)atime.tfinal());
-      PetscLogEventEnd(measurements, 0, 0, 0, 0);
-      PetscLogStagePop();
     }
-
-    // on separate frequency: charge-kick response
-    if (ahandler.saveFrequencyKick > 0 and
-        steps % ahandler.saveFrequencyKick == 0) {
-      PetscLogStagePush(prof.measure_stage);
-      PetscLogEventBegin(measurements, 0, 0, 0, 0);
-      measurer.measure_charge_kick(&model->solution);
-      if (rank == 0) {
-        measurer_output->save_charge_kick();
-      }
-      PetscLogEventEnd(measurements, 0, 0, 0, 0);
-      PetscLogStagePop();
-    }
-
-    // on separate frequency: measure the topological charge Fourier readout
-    if (ahandler.saveFrequencyTopcharge > 0 and
-        steps % ahandler.saveFrequencyTopcharge == 0) {
-      PetscLogStagePush(prof.measure_stage);
-      PetscLogEventBegin(measurements, 0, 0, 0, 0);
-      measurer.measure_topcharge(&model->solution);
-      if (rank == 0) {
-        measurer_output->save_topcharge();
-      }
-      PetscLogEventEnd(measurements, 0, 0, 0, 0);
-      PetscLogStagePop();
-    }
-
-    // on separate frequency: radially binned 3D power spectra of the fields
-    if (ahandler.saveFrequencyFields > 0 and
-        steps % ahandler.saveFrequencyFields == 0) {
-      PetscLogStagePush(prof.measure_stage);
-      PetscLogEventBegin(measurements, 0, 0, 0, 0);
-      measurer.measure_field_spectra(&model->solution);
-      if (ahandler.fixed_frame_spectra) {
-        measurer.measure_fixed_frame_spectra(&model->solution);
-      }
-      if (rank == 0) {
-        measurer_output->save_field_spectra();
-      }
-      PetscLogEventEnd(measurements, 0, 0, 0, 0);
-      PetscLogStagePop();
-    }
+    PetscLogEventEnd(measurements, 0, 0, 0, 0);
+    PetscLogStagePop();
 
     // Coarsenings: one for each entry of time_start_coarsening (sorted)
     // that has been reached, each from the current solution
     while (next_coarsening < ahandler.time_start_coarsening.size() &&
            atime.t() >=
                ahandler.time_start_coarsening[next_coarsening] - tiny) {
-      run_coarsening(ahandler.time_start_coarsening[next_coarsening], model,
-                     measurer, measurer_output.get(), rank);
+      coarsening.run(ahandler.time_start_coarsening[next_coarsening],
+                     measurer.context(), out);
       next_coarsening++;
     }
 

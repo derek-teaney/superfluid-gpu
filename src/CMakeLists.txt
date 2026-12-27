@@ -1,8 +1,15 @@
 # Create your small core library
 add_library(modelg
     measurer.cxx
+    Observable.cxx
+    MeasureKernels.cxx
+    SitePass.cxx
+    FieldSpectra.cxx
+    FixedFrameSpectra.cxx
+    ChargeKick.cxx
+    TopCharge.cxx
+    Coarsening.cxx
     Transform3D.cxx
-    measurer_output.cxx
     Stepper.cxx
     NoiseGenerator.cxx
     RandomSpins.cxx
