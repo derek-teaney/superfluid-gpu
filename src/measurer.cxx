@@ -6,6 +6,7 @@
 #include "Profiling.h"
 #include "nvector.h"
 #include <cstdio>
+#include <initializer_list>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -792,24 +793,27 @@ static PetscErrorCode n0_relation_kokkos(DM da, Vec L, PetscReal chi,
 #endif
 
 #ifdef SFGPU_CUFFT
-// GPU kernel: bin scale*|ft(k)|^2 of the half spectrum ft (device memory)
-// into the radial shells with atomic adds. A free function because nvcc
-// rejects device lambdas in private members.
-static void radial_binning_kokkos(const cufftDoubleComplex *ft, int Nlat,
-                                  int nbins, double scale,
+// GPU kernel: bin scale*|ft(k)|^2 of this rank's box of the spectrum ft
+// (device memory) into the radial shells with atomic adds. The shells count
+// the modes of the half spectrum (kx <= N/2) once each, as before, so in a
+// full spectrum the modes with kx > N/2 are skipped. A free function because
+// nvcc rejects device lambdas in private members.
+static void radial_binning_kokkos(const cufftDoubleComplex *ft,
+                                  const SpecBox box, int nbins, double scale,
                                   const Kokkos::View<double *> &Sk,
                                   const Kokkos::View<double *> &Ns) {
-  const int nxh = Nlat / 2 + 1;
+  const int Nlat = box.N;
   Kokkos::parallel_for(
       "RadialBinning",
-      Kokkos::MDRangePolicy<
-          Kokkos::Rank<3, Kokkos::Iterate::Right, Kokkos::Iterate::Right>>(
-          {0, 0, 0}, {Nlat, Nlat, nxh}),
-      KOKKOS_LAMBDA(int kz, int ky, int kx) {
+      Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, box.size()),
+      KOKKOS_LAMBDA(size_t idx) {
+        // Global mode of this entry; half-spectrum modes only
+        int kx, ky, kz;
+        box.mode(idx, kx, ky, kz);
+        if (kx > Nlat / 2) return;
+
+        // Its shell
         const int m = shell_index(kz, ky, kx, Nlat, nbins);
-        const size_t idx =
-            (static_cast<size_t>(kz) * Nlat + static_cast<size_t>(ky)) * nxh +
-            static_cast<size_t>(kx);
         const cufftDoubleComplex z = ft[idx];
         Kokkos::atomic_add(&Sk(m), scale * (z.x * z.x + z.y * z.y));
         Kokkos::atomic_add(&Ns(m), 1.0);
@@ -818,23 +822,48 @@ static void radial_binning_kokkos(const cufftDoubleComplex *ft, int Nlat,
 }
 #endif
 
-// Bin scale*|ft(k)|^2 of the half spectrum ft (host memory) into the radial
-// shells
-static void radial_binning_host(const std::complex<double> *ft, int Nlat,
-                                int nbins, double scale, double *Sk,
-                                double *Ns) {
-  const int nxh = Nlat / 2 + 1;
-  for (int kz = 0; kz < Nlat; kz++) {
-    for (int ky = 0; ky < Nlat; ky++) {
-      for (int kx = 0; kx < nxh; kx++) {
-        const int m = shell_index(kz, ky, kx, Nlat, nbins);
-        const size_t idx =
-            (static_cast<size_t>(kz) * Nlat + static_cast<size_t>(ky)) * nxh +
-            static_cast<size_t>(kx);
-        Sk[m] += scale * std::norm(ft[idx]);
-        Ns[m] += 1.0;
-      }
-    }
+// Bin scale*|ft(k)|^2 of this rank's box of the spectrum ft (host memory)
+// into the radial shells (half-spectrum modes only, as in the kernel)
+static void radial_binning_host(const std::complex<double> *ft,
+                                const SpecBox box, int nbins, double scale,
+                                double *Sk, double *Ns) {
+  for (size_t idx = 0; idx < box.size(); idx++) {
+    // Global mode of this entry; half-spectrum modes only
+    int kx, ky, kz;
+    box.mode(idx, kx, ky, kz);
+    if (kx > box.N / 2) continue;
+
+    // Its shell
+    const int m = shell_index(kz, ky, kx, box.N, nbins);
+    Sk[m] += scale * std::norm(ft[idx]);
+    Ns[m] += 1.0;
+  }
+}
+
+// Per-bin partial sums of all ranks summed on rank 0, with one reduce: the
+// vectors are concatenated, reduced and unpacked again on rank 0 (the other
+// ranks keep their partial sums)
+static void reduce_to_root(std::initializer_list<double *> parts,
+                           size_t len) {
+  PetscMPIInt rank;
+  MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
+
+  // Concatenate
+  std::vector<double> buf;
+  buf.reserve(parts.size() * len);
+  for (double *p : parts) buf.insert(buf.end(), p, p + len);
+
+  // Sum on rank 0
+  MPI_Reduce(rank == 0 ? MPI_IN_PLACE : buf.data(), buf.data(),
+             static_cast<int>(buf.size()), MPI_DOUBLE, MPI_SUM, 0,
+             PETSC_COMM_WORLD);
+
+  // Unpack on rank 0
+  if (rank != 0) return;
+  size_t off = 0;
+  for (double *p : parts) {
+    std::copy(buf.begin() + off, buf.begin() + off + len, p);
+    off += len;
   }
 }
 
@@ -849,11 +878,9 @@ PetscErrorCode Measurer::setupSpectra() {
 PetscErrorCode Measurer::radialSpectrum(double *Sk, double *Nshell,
                                         std::complex<double> *zero) {
   PetscFunctionBeginUser;
-  // Gather q to rank 0 and transform it there
+  // Transform q (collective); each rank holds its box of the spectrum
   const Transform3D::Spectrum ft = xf->forward();
-  if (!xf->root()) {
-    PetscFunctionReturn(PETSC_SUCCESS);
-  }
+  const SpecBox box = ft.box;
 
   // S(k) = <|q(k)|^2> per shell with q(k) = (1/N^3) \sum_x e^{-ikx} q(x)
   const int nbins = NtopchargeBins;
@@ -861,13 +888,14 @@ PetscErrorCode Measurer::radialSpectrum(double *Sk, double *Nshell,
   const double scale = 1.0 / (ntot * ntot);
   std::fill(Sk, Sk + nbins, 0.0);
   std::fill(Nshell, Nshell + nbins, 0.0);
+  double z0[2] = {0., 0.};  // q(k = 0) from the rank that holds it
 
 #ifdef SFGPU_CUFFT
-  if (ft.on_device()) {
+  if (xf->device()) {
     // Binning on the device; only the shells come back to the host
     Kokkos::View<double *> Sk_dev("Sk", nbins);
     Kokkos::View<double *> Ns_dev("Nshell", nbins);
-    radial_binning_kokkos(ft.dev, N, nbins, scale, Sk_dev, Ns_dev);
+    radial_binning_kokkos(ft.dev, box, nbins, scale, Sk_dev, Ns_dev);
     auto Sk_host =
         Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Sk_dev);
     auto Ns_host =
@@ -876,15 +904,27 @@ PetscErrorCode Measurer::radialSpectrum(double *Sk, double *Nshell,
       Sk[m] = Sk_host(m);
       Nshell[m] = Ns_host(m);
     }
-    cufftDoubleComplex z0;
-    cudaMemcpy(&z0, ft.dev, sizeof(z0), cudaMemcpyDeviceToHost);
-    *zero = std::complex<double>(z0.x, z0.y) / ntot;
+    if (box.has_zero()) {
+      cudaMemcpy(z0, ft.dev, sizeof(z0), cudaMemcpyDeviceToHost);
+    }
   } else
 #endif
   {
-    radial_binning_host(ft.host, N, nbins, scale, Sk, Nshell);
-    *zero = ft.host[0] / ntot;
+    radial_binning_host(ft.host, box, nbins, scale, Sk, Nshell);
+    if (box.has_zero()) {
+      z0[0] = ft.host[0].real();
+      z0[1] = ft.host[0].imag();
+    }
   }
+
+  // Shell sums and the zero mode on rank 0
+  std::vector<double> zero_part(z0, z0 + 2);
+  zero_part.resize(nbins, 0.);
+  reduce_to_root({Sk, Nshell, zero_part.data()}, nbins);
+  if (!xf->root()) {
+    PetscFunctionReturn(PETSC_SUCCESS);
+  }
+  *zero = std::complex<double>(zero_part[0], zero_part[1]) / ntot;
 
   for (int m = 0; m < nbins; m++) {
     if (Nshell[m] > 0.0) {
@@ -952,19 +992,25 @@ void Measurer::computeTopChargeFourier(Vec *solution) {
 void Measurer::setupFieldBins() { setupSpectra(); }
 
 // -----------------------------------------------------------------------
-// Host binning: accumulate |pi|^2, |A|^2, Re[pi*conj(A)] using precomputed
-// ShellBins (bin and weight of a mode on the fly).  Im[pi*conj(A)] is exactly zero for real fields
+// Host binning over this rank's box of two spectra: accumulate |pi|^2, |A|^2,
+// Re[pi*conj(A)] per bin (ShellBins gives the bin of a mode, the box its
+// global indices and weight). Im[pi*conj(A)] is exactly zero for real fields
 // (Hermitian symmetry) and is not stored.
 // -----------------------------------------------------------------------
 static void field_binning_host(const std::complex<double> *ft_pi,
                                const std::complex<double> *ft_A,
-                               size_t nmodes, double scale,
+                               const SpecBox box, double scale,
                                const ShellBins sb,
                                double *Ppipi, double *PAA, double *ReC) {
-  for (size_t idx = 0; idx < nmodes; idx++) {
-    const int b = sb.bin(idx);
+  for (size_t idx = 0; idx < box.size(); idx++) {
+    // Global mode, its bin and weight
+    int kx, ky, kz;
+    box.mode(idx, kx, ky, kz);
+    const int b = sb.bin(kx, ky, kz);
     if (b < 0) continue;
-    const double w = sb.weight(idx) * scale;
+    const double w = box.weight(kx) * scale;
+
+    // Accumulate
     Ppipi[b] += w * std::norm(ft_pi[idx]);
     PAA[b]   += w * std::norm(ft_A[idx]);
     const std::complex<double> c = ft_pi[idx] * std::conj(ft_A[idx]);
@@ -972,34 +1018,44 @@ static void field_binning_host(const std::complex<double> *ft_pi,
   }
 }
 
-// Host binning of one spectrum: P += scale * weight * |ft|^2 per bin
+// Host binning of one spectrum over this rank's box:
+// P += scale * weight * |ft|^2 per bin
 static void field_binning_single_host(const std::complex<double> *ft,
-                                      size_t nmodes, double scale,
+                                      const SpecBox box, double scale,
                                       const ShellBins sb, double *P) {
-  for (size_t idx = 0; idx < nmodes; idx++) {
-    const int b = sb.bin(idx);
+  for (size_t idx = 0; idx < box.size(); idx++) {
+    int kx, ky, kz;
+    box.mode(idx, kx, ky, kz);
+    const int b = sb.bin(kx, ky, kz);
     if (b < 0) continue;
-    P[b] += sb.weight(idx) * scale * std::norm(ft[idx]);
+    P[b] += box.weight(kx) * scale * std::norm(ft[idx]);
   }
 }
 
 #ifdef SFGPU_CUFFT
 // -----------------------------------------------------------------------
-// GPU binning kernel for the field spectra (precomputed bin map on device)
+// GPU binning kernels for the field spectra, over this rank's box
 // -----------------------------------------------------------------------
+using ModeRange = Kokkos::RangePolicy<Kokkos::IndexType<size_t>>;
+
 static void field_binning_kokkos(const cufftDoubleComplex *ft_pi,
                                  const cufftDoubleComplex *ft_A,
-                                 size_t nmodes, double scale,
+                                 const SpecBox box, double scale,
                                  const ShellBins sb,
                                  const Kokkos::View<double *> &Ppipi,
                                  const Kokkos::View<double *> &PAA,
                                  const Kokkos::View<double *> &ReC) {
   Kokkos::parallel_for(
-      "FieldBinning", static_cast<int>(nmodes),
-      KOKKOS_LAMBDA(int idx) {
-        const int b = sb.bin(static_cast<size_t>(idx));
+      "FieldBinning", ModeRange(0, box.size()),
+      KOKKOS_LAMBDA(size_t idx) {
+        // Global mode, its bin and weight
+        int kx, ky, kz;
+        box.mode(idx, kx, ky, kz);
+        const int b = sb.bin(kx, ky, kz);
         if (b < 0) return;
-        const double w = sb.weight(static_cast<size_t>(idx)) * scale;
+        const double w = box.weight(kx) * scale;
+
+        // Accumulate
         const cufftDoubleComplex zp = ft_pi[idx];
         const cufftDoubleComplex za = ft_A[idx];
         Kokkos::atomic_add(&Ppipi(b), w * (zp.x * zp.x + zp.y * zp.y));
@@ -1011,16 +1067,19 @@ static void field_binning_kokkos(const cufftDoubleComplex *ft_pi,
 
 // GPU binning of one spectrum: P += scale * weight * |ft|^2 per bin
 static void field_binning_single_kokkos(const cufftDoubleComplex *ft,
-                                        size_t nmodes, double scale,
+                                        const SpecBox box, double scale,
                                         const ShellBins sb,
                                         const Kokkos::View<double *> &P) {
   Kokkos::parallel_for(
-      "FieldBinningSingle", static_cast<int>(nmodes),
-      KOKKOS_LAMBDA(int idx) {
-        const int b = sb.bin(static_cast<size_t>(idx));
+      "FieldBinningSingle", ModeRange(0, box.size()),
+      KOKKOS_LAMBDA(size_t idx) {
+        int kx, ky, kz;
+        box.mode(idx, kx, ky, kz);
+        const int b = sb.bin(kx, ky, kz);
         if (b < 0) return;
         const cufftDoubleComplex z = ft[idx];
-        Kokkos::atomic_add(&P(b), sb.weight(static_cast<size_t>(idx)) * scale * (z.x * z.x + z.y * z.y));
+        Kokkos::atomic_add(&P(b), box.weight(kx) * scale *
+                                      (z.x * z.x + z.y * z.y));
       });
   Kokkos::fence();
 }
@@ -1142,26 +1201,27 @@ void Measurer::computeFieldSpectra(Vec *solution) {
   std::fill(field_ReC.begin(), field_ReC.end(), 0.0);
   std::fill(field_PVV.begin(), field_PVV.end(), 0.0);
 
+  // This rank's box of every spectrum (the whole half spectrum on rank 0
+  // and empty elsewhere with the gather backend)
   const double ntot = static_cast<double>(N) * N * N;
   const double scale = 1.0 / (ntot * ntot);
-  const size_t nmodes = xf->nmodes();  // 0 except on rank 0
-  const bool root = xf->root();
+  const SpecBox box = xf->box();
   const bool vector = model->data.ahandler.vector_spectra;
 
 #ifdef SFGPU_CUFFT
   // Accumulators on the device, used if the spectra are there
+  const bool on_device = xf->device();
   Kokkos::View<double *> Ppipi_d("Ppipi", nb), PAA_d("PAA", nb),
       ReC_d("ReC", nb), PVV_d("PVV", nb);
-  bool on_device = false;
 #endif
 
   // 2. Loop over components a = 0..Nphi-1
   for (int a = 0; a < ModelAData::Nphi; a++) {
 
-    // --- phi_a(k): transform and keep ---
+    // --- phi_a(k): transform and keep this rank's box ---
     get_field_component(da, *solution, a, qb);
     Transform3D::Spectrum ft = xf->forward();
-    if (root) {
+    if (box.size() > 0) {
       if (!field_keep.host && !field_keep.on_device()) {
         field_keep = xf->alloc(1);
       }
@@ -1171,43 +1231,38 @@ void Measurer::computeFieldSpectra(Vec *solution) {
     // --- A_a(k) with the local n(x), binned with phi_a(k) ---
     rotated_charge_component(da, *solution, a, false, qb);
     ft = xf->forward();
-    if (root) {
 #ifdef SFGPU_CUFFT
-      if (ft.on_device()) {
-        on_device = true;
-        field_binning_kokkos(field_keep.dev, ft.dev, nmodes, scale,
-                             field_bins.device(), Ppipi_d, PAA_d, ReC_d);
-      } else
+    if (on_device) {
+      field_binning_kokkos(field_keep.dev, ft.dev, box, scale,
+                           field_bins.device(), Ppipi_d, PAA_d, ReC_d);
+    } else
 #endif
-      {
-        field_binning_host(field_keep.host, ft.host, nmodes, scale,
-                           field_bins.host(), field_Pphi.data(),
-                           field_PAA.data(), field_ReC.data());
-      }
+    {
+      field_binning_host(field_keep.host, ft.host, box, scale,
+                         field_bins.host(), field_Pphi.data(),
+                         field_PAA.data(), field_ReC.data());
     }
 
     // --- With vector_spectra: V_a(x) with the same local n(x), |V_a(k)|^2 ---
     if (vector) {
       rotated_charge_component(da, *solution, a, true, qb);
       ft = xf->forward();
-      if (root) {
 #ifdef SFGPU_CUFFT
-        if (ft.on_device()) {
-          field_binning_single_kokkos(ft.dev, nmodes, scale,
-                                      field_bins.device(), PVV_d);
-        } else
+      if (on_device) {
+        field_binning_single_kokkos(ft.dev, box, scale, field_bins.device(),
+                                    PVV_d);
+      } else
 #endif
-        {
-          field_binning_single_host(ft.host, nmodes, scale, field_bins.host(),
-                                    field_PVV.data());
-        }
+      {
+        field_binning_single_host(ft.host, box, scale, field_bins.host(),
+                                  field_PVV.data());
       }
     }
   } // end loop over a
 
 #ifdef SFGPU_CUFFT
-  // 3. Device accumulators back to the host
-  if (root && on_device) {
+  // 3. Device accumulators back to the host (every rank's partial sums)
+  if (on_device) {
     auto P = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Ppipi_d);
     auto A = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), PAA_d);
     auto C = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), ReC_d);
@@ -1221,10 +1276,15 @@ void Measurer::computeFieldSpectra(Vec *solution) {
   }
 #endif
 
-  // 4. Normalize: divide by the (time-independent) full k-space mode count
+  // 4. Partial sums of all ranks on rank 0
+  reduce_to_root({field_Pphi.data(), field_PAA.data(), field_ReC.data(),
+                  field_PVV.data()},
+                 nb);
+
+  // 5. Normalize: divide by the (time-independent) full k-space mode count
   //    per bin, summed over Nphi components.  Nshell was precomputed in the
   //    constructor per component; multiply by Nphi for the trace.
-  if (root) {
+  if (xf->root()) {
     for (int b = 0; b < nb; b++) {
       const double Nb = field_Nshell[b] * ModelAData::Nphi;
       if (Nb > 0.0) {
@@ -1249,8 +1309,7 @@ void Measurer::computeFixedFrameSpectra(Vec *solution) {
   const int nb = NFieldBins;
   const double ntot = static_cast<double>(N) * N * N;
   const double scale = 1.0 / (ntot * ntot);
-  const size_t nmodes = xf->nmodes();
-  const bool root = xf->root();
+  const SpecBox box = xf->box();
 
   // Host accumulators
   for (auto *v : {&fixed_Pphi0, &fixed_PphiT, &fixed_PA, &fixed_PV,
@@ -1260,25 +1319,23 @@ void Measurer::computeFixedFrameSpectra(Vec *solution) {
 
 #ifdef SFGPU_CUFFT
   // Device accumulators, used if the spectra are there
+  const bool on_device = xf->device();
   Kokkos::View<double *> P0_d("P0", nb), PT_d("PT", nb), PA_d("PA", nb),
       PV_d("PV", nb), ReAV_d("ReAV", nb);
-  bool on_device = false;
 #endif
 
   // phi_0, then phi_1..3: |phi_a(k)|^2 into P0 or PT
   for (int a = 0; a < ModelAData::Nphi; a++) {
     get_field_component(da, *solution, a, xf->block());
     const Transform3D::Spectrum ft = xf->forward();
-    if (!root) continue;
 #ifdef SFGPU_CUFFT
-    if (ft.on_device()) {
-      on_device = true;
-      field_binning_single_kokkos(ft.dev, nmodes, scale, field_bins.device(),
+    if (on_device) {
+      field_binning_single_kokkos(ft.dev, box, scale, field_bins.device(),
                                   a == 0 ? P0_d : PT_d);
       continue;
     }
 #endif
-    field_binning_single_host(ft.host, nmodes, scale, field_bins.host(),
+    field_binning_single_host(ft.host, box, scale, field_bins.host(),
                               a == 0 ? fixed_Pphi0.data()
                                      : fixed_PphiT.data());
   }
@@ -1289,7 +1346,7 @@ void Measurer::computeFixedFrameSpectra(Vec *solution) {
     // Stored axial charge i, transformed and kept
     get_field_component(da, *solution, ModelAData::OffsetA + i, xf->block());
     xf->forward();
-    if (root) {
+    if (box.size() > 0) {
       if (!field_keep.host && !field_keep.on_device()) {
         field_keep = xf->alloc(1);
       }
@@ -1299,22 +1356,21 @@ void Measurer::computeFixedFrameSpectra(Vec *solution) {
     // Stored vector charge i, binned with the axial one
     get_field_component(da, *solution, ModelAData::OffsetA + 3 + i, xf->block());
     const Transform3D::Spectrum ft = xf->forward();
-    if (!root) continue;
 #ifdef SFGPU_CUFFT
-    if (ft.on_device()) {
-      field_binning_kokkos(field_keep.dev, ft.dev, nmodes, scale,
+    if (on_device) {
+      field_binning_kokkos(field_keep.dev, ft.dev, box, scale,
                            field_bins.device(), PA_d, PV_d, ReAV_d);
       continue;
     }
 #endif
-    field_binning_host(field_keep.host, ft.host, nmodes, scale,
+    field_binning_host(field_keep.host, ft.host, box, scale,
                        field_bins.host(), fixed_PA.data(), fixed_PV.data(),
                        fixed_ReAV.data());
   }
 
 #ifdef SFGPU_CUFFT
-  // Device accumulators back to the host
-  if (root && on_device) {
+  // Device accumulators back to the host (every rank's partial sums)
+  if (on_device) {
     const std::pair<Kokkos::View<double *>, std::vector<double> *> acc[] = {
         {P0_d, &fixed_Pphi0}, {PT_d, &fixed_PphiT}, {PA_d, &fixed_PA},
         {PV_d, &fixed_PV},    {ReAV_d, &fixed_ReAV}};
@@ -1325,8 +1381,13 @@ void Measurer::computeFixedFrameSpectra(Vec *solution) {
   }
 #endif
 
+  // Partial sums of all ranks on rank 0
+  reduce_to_root({fixed_Pphi0.data(), fixed_PphiT.data(), fixed_PA.data(),
+                  fixed_PV.data(), fixed_ReAV.data()},
+                 nb);
+
   // Mean per mode and per component: phi_0 is one component, the others three
-  if (root) {
+  if (xf->root()) {
     for (int b = 0; b < nb; b++) {
       const double Nb = field_Nshell[b];
       if (Nb <= 0.0) continue;
@@ -1362,38 +1423,37 @@ static std::vector<double> laplacian_1d(PetscInt N, double h) {
   return lam;
 }
 
-// work = (ft(k) exp(-coef_tau lambda(k)) + zero_shift [k = 0]) * inv_ntot on
-// the half spectrum, idx = (kz * N + ky) * (N/2+1) + kx. Host version.
+// work = (ft(k) exp(-coef_tau lambda(k)) + zero_shift [k = 0]) * inv_ntot
+// over this rank's box of the spectrum. Host version.
 static void decay_spectrum_host(const std::complex<double> *ft,
-                                std::complex<double> *work, PetscInt N,
+                                std::complex<double> *work, const SpecBox box,
                                 const std::vector<double> &lx,
                                 const std::vector<double> &ly,
                                 const std::vector<double> &lz,
                                 double coef_tau, double zero_shift,
                                 double inv_ntot) {
-  const PetscInt nxh = N / 2 + 1;
-  for (PetscInt kz = 0; kz < N; kz++) {
-    for (PetscInt ky = 0; ky < N; ky++) {
-      for (PetscInt kx = 0; kx < nxh; kx++) {
-        const size_t idx = (static_cast<size_t>(kz) * N + ky) * nxh + kx;
-        const double f = exp(-coef_tau * (lx[kx] + ly[ky] + lz[kz]));
-        work[idx] = ft[idx] * (f * inv_ntot);
-      }
-    }
+  for (size_t idx = 0; idx < box.size(); idx++) {
+    int kx, ky, kz;
+    box.mode(idx, kx, ky, kz);
+    const double f = exp(-coef_tau * (lx[kx] + ly[ky] + lz[kz]));
+    work[idx] = ft[idx] * (f * inv_ntot);
   }
-  work[0] += zero_shift * inv_ntot;
+
+  // The uniform drive, at k = 0 if this rank holds it
+  if (box.has_zero()) work[0] += zero_shift * inv_ntot;
 }
 
 #ifdef SFGPU_CUFFT
 // Device version of decay_spectrum_host. A free function because nvcc does
 // not allow lambdas in private member functions.
 static void decay_spectrum_kokkos(const cufftDoubleComplex *ft,
-                                  cufftDoubleComplex *work, PetscInt N,
+                                  cufftDoubleComplex *work, const SpecBox box,
                                   const std::vector<double> &lx_h,
                                   const std::vector<double> &ly_h,
                                   const std::vector<double> &lz_h,
                                   double coef_tau, double zero_shift,
                                   double inv_ntot) {
+  const PetscInt N = box.N;
   Kokkos::View<double *> lx("lx", N), ly("ly", N), lz("lz", N);
   {
     auto hx = Kokkos::create_mirror_view(lx);
@@ -1408,21 +1468,21 @@ static void decay_spectrum_kokkos(const cufftDoubleComplex *ft,
     Kokkos::deep_copy(ly, hy);
     Kokkos::deep_copy(lz, hz);
   }
-  const size_t nxh = N / 2 + 1;
-  const size_t nmodes = static_cast<size_t>(N) * N * nxh;
-  const size_t nN = N;
+  const bool zero_here = box.has_zero();
   Kokkos::parallel_for(
-      "DecaySpectrum", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, nmodes),
+      "DecaySpectrum", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, box.size()),
       KOKKOS_LAMBDA(size_t idx) {
-        const size_t kx = idx % nxh;
-        const size_t ky = (idx / nxh) % nN;
-        const size_t kz = idx / (nxh * nN);
+        // Global mode and its decay factor
+        int kx, ky, kz;
+        box.mode(idx, kx, ky, kz);
         const double f =
             Kokkos::exp(-coef_tau * (lx(kx) + ly(ky) + lz(kz))) * inv_ntot;
+
+        // Decayed mode, plus the uniform drive at k = 0
         cufftDoubleComplex w;
         w.x = ft[idx].x * f;
         w.y = ft[idx].y * f;
-        if (idx == 0) {
+        if (zero_here && idx == 0) {
           w.x += zero_shift * inv_ntot;
         }
         work[idx] = w;
@@ -1502,10 +1562,10 @@ void Measurer::setupAnalyticalCoarsening(Vec *U) {
   constexpr PetscInt Ndof = ModelAData::Ndof;
 
   for (PetscInt c = 0; c < Ndof; c++) {
-    // Component c to rank 0, transformed and kept (spectrum c of coarse_ft)
+    // Component c transformed, this rank's box kept (spectrum c of coarse_ft)
     get_field_component(da, *U, c, xf->block());
     xf->forward();
-    if (xf->root()) {
+    if (nmodes > 0) {
       if (!coarse_ft.host && !coarse_ft.on_device()) {
         coarse_ft = xf->alloc(Ndof);
       }
@@ -1540,9 +1600,9 @@ void Measurer::analyticalCoarsenedField(double tau, Vec *out) {
                        coeff.sigmabyf(data.atime.t()) * tau
                  : 0.;
 
-    // Decayed spectrum into the work buffer (rank 0)
+    // Decayed spectrum into the work buffer (this rank's box)
     Transform3D::Buffer w;
-    if (xf->root()) {
+    if (nmodes > 0) {
       w = xf->work();
 #ifdef SFGPU_CUFFT
       if (coarse_ft.on_device()) {
@@ -1550,13 +1610,13 @@ void Measurer::analyticalCoarsenedField(double tau, Vec *out) {
           throw std::runtime_error("analytical coarsening: spectra on the "
                                    "device but the work buffer on the host");
         }
-        decay_spectrum_kokkos(coarse_ft.dev + c * nmodes, w.dev, N, lx, ly, lz,
-                              coef_tau, zero_shift, 1. / ntot);
+        decay_spectrum_kokkos(coarse_ft.dev + c * nmodes, w.dev, xf->box(), lx,
+                              ly, lz, coef_tau, zero_shift, 1. / ntot);
       } else
 #endif
       {
-        decay_spectrum_host(coarse_ft.host + c * nmodes, w.host, N, lx, ly, lz,
-                            coef_tau, zero_shift, 1. / ntot);
+        decay_spectrum_host(coarse_ft.host + c * nmodes, w.host, xf->box(), lx,
+                            ly, lz, coef_tau, zero_shift, 1. / ntot);
       }
     }
 
@@ -1760,18 +1820,20 @@ void Measurer::computeN0Relation(Vec *solution) {
 #ifdef SFGPU_CUFFT
 using KickRange = Kokkos::RangePolicy<Kokkos::IndexType<size_t>>;
 
-// out(b) += scale * weight * Re[f(k) g(k)*] over the half spectrum
+// out(b) += scale * weight * Re[f(k) g(k)*] over the box of the spectra
 static void kick_corr_kokkos(const cufftDoubleComplex *f,
-                             const cufftDoubleComplex *g, size_t nmodes,
+                             const cufftDoubleComplex *g, const SpecBox box,
                              double scale, const ShellBins sb,
                              const Kokkos::View<double *> &out) {
   Kokkos::parallel_for(
-      "KickCorr", KickRange(0, nmodes), KOKKOS_LAMBDA(size_t idx) {
-        const int b = sb.bin(idx);
+      "KickCorr", KickRange(0, box.size()), KOKKOS_LAMBDA(size_t idx) {
+        int kx, ky, kz;
+        box.mode(idx, kx, ky, kz);
+        const int b = sb.bin(kx, ky, kz);
         if (b < 0) return;
         const cufftDoubleComplex zf = f[idx];
         const cufftDoubleComplex zg = g[idx];
-        Kokkos::atomic_add(&out(b), sb.weight(idx) * scale *
+        Kokkos::atomic_add(&out(b), box.weight(kx) * scale *
                                         (zf.x * zg.x + zf.y * zg.y));
       });
   Kokkos::fence();
@@ -1875,19 +1937,20 @@ void Measurer::kickGatherComponent(Vec *solution, PetscInt c, double *dst) {
 }
 
 #ifdef SFGPU_CUFFT
-// work = ft / ntot for |k| < kmax, 0 otherwise (half spectrum, kx fastest)
+// work = ft / ntot for |k| < kmax, 0 otherwise, over the box of the spectrum
 static void kick_bandlimit_kokkos(const cufftDoubleComplex *ft,
-                                  cufftDoubleComplex *work, size_t N,
+                                  cufftDoubleComplex *work, const SpecBox box,
                                   double kmax) {
-  const size_t nxh = N / 2 + 1;
-  const size_t nmodes = N * N * nxh;
+  const int N = box.N;
   const double inv_ntot = 1. / (static_cast<double>(N) * N * N);
   const double kf = 2. * Kokkos::numbers::pi_v<double> / N;
   Kokkos::parallel_for(
-      "KickBandLimit", KickRange(0, nmodes), KOKKOS_LAMBDA(size_t idx) {
-        // Integer wave vector of this mode (kx >= 0 in the half spectrum)
-        const size_t kx = idx % nxh, ky = (idx / nxh) % N, kz = idx / (nxh * N);
-        const double nx = kx, ny = (ky <= N / 2) ? ky : (double)ky - (double)N,
+      "KickBandLimit", KickRange(0, box.size()), KOKKOS_LAMBDA(size_t idx) {
+        // Integer wave vector of this mode
+        int kx, ky, kz;
+        box.mode(idx, kx, ky, kz);
+        const double nx = (kx <= N / 2) ? kx : (double)kx - (double)N,
+                     ny = (ky <= N / 2) ? ky : (double)ky - (double)N,
                      nz = (kz <= N / 2) ? kz : (double)kz - (double)N;
         const double k = kf * Kokkos::sqrt(nx * nx + ny * ny + nz * nz);
 
@@ -1914,14 +1977,15 @@ void Measurer::bandLimitCharges(Vec *solution, double kmax) {
     get_field_component(da, *solution, comp, xf->block());
     const Transform3D::Spectrum ft = xf->forward();
 
-    // Drop |k| >= kmax (rank 0), transform back and return to the solution
+    // Drop |k| >= kmax (this rank's box), transform back and return to the
+    // solution
     Transform3D::Buffer w;
-    if (xf->root()) {
-      if (!ft.on_device()) {
-        throw std::runtime_error("charge_kick_kmax: field not on the device");
-      }
+    if (!xf->device()) {
+      throw std::runtime_error("charge_kick_kmax: field not on the device");
+    }
+    if (ft.box.size() > 0) {
       w = xf->work();
-      kick_bandlimit_kokkos(ft.dev, w.dev, N, kmax);
+      kick_bandlimit_kokkos(ft.dev, w.dev, ft.box, kmax);
     }
     xf->inverse_to_scratch(w);
     set_field_component(da, *solution, comp, xf->block());
@@ -1970,7 +2034,9 @@ void Measurer::setupChargeKick(Vec *solution, double eps) {
   PetscMPIInt rank;
   MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
   const size_t ntot = static_cast<size_t>(N) * N * N;
-  const size_t nmodes = xf->nmodes();
+  // The kick works on full volumes on rank 0: whole half spectra there
+  const SpecBox kbox = SpecBox::whole_half(N);
+  const size_t nmodes = (rank == 0) ? kbox.size() : 0;
   if (rank == 0) {
     bool ok = cudaMalloc(&d_kick_eta, 6 * nmodes * sizeof(cufftDoubleComplex)) ==
                   cudaSuccess &&
@@ -1995,7 +2061,7 @@ void Measurer::setupChargeKick(Vec *solution, double eps) {
 
       Kokkos::View<double *> out("kickN", nb);
       kick_corr_kokkos(d_kick_eta + c * nmodes, d_kick_eta + c * nmodes,
-                       nmodes, scale, field_bins.device(), out);
+                       kbox, scale, field_bins.device(), out);
       auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), out);
       for (int b = 0; b < nb; b++) kick_N[(c < 3 ? 0 : 1) * nb + b] += h(b);
     }
@@ -2017,7 +2083,8 @@ void Measurer::measure_charge_kick(Vec *solution) {
   PetscMPIInt rank;
   MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
   const size_t ntot = static_cast<size_t>(N) * N * N;
-  const size_t nmodes = xf->nmodes();
+  const SpecBox kbox = SpecBox::whole_half(N);  // full volumes on rank 0
+  const size_t nmodes = (rank == 0) ? kbox.size() : 0;
   const double scale = 1. / (static_cast<double>(ntot) * ntot);
   std::fill(kick_X.begin(), kick_X.end(), 0.);
   std::fill(kick_XT0.begin(), kick_XT0.end(), 0.);
@@ -2028,7 +2095,7 @@ void Measurer::measure_charge_kick(Vec *solution) {
   auto corr_into = [&](const cufftDoubleComplex *f, int c,
                        std::vector<double> &out, size_t row) {
     Kokkos::View<double *> v("kickX", nb);
-    kick_corr_kokkos(f, d_kick_eta + c * nmodes, nmodes, scale,
+    kick_corr_kokkos(f, d_kick_eta + c * nmodes, kbox, scale,
                      field_bins.device(), v);
     auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), v);
     for (int b = 0; b < nb; b++) out[row * nb + b] += h(b);
@@ -2071,7 +2138,7 @@ void Measurer::measure_charge_kick(Vec *solution) {
   cufftDoubleComplex *work = xf->work().dev;
   for (size_t l = 0; l < nflow; l++) {
     for (int a = 0; a < ModelAData::Nphi; a++) {
-      decay_spectrum_kokkos(d_kick_nk + a * nmodes, work, N, lx, ly, lz,
+      decay_spectrum_kokkos(d_kick_nk + a * nmodes, work, kbox, lx, ly, lz,
                             0.5 * ah.kick_flow_l2[l], 0.,
                             1. / static_cast<double>(ntot));
       xf->inverse(work, d_kick_u + a * ntot);

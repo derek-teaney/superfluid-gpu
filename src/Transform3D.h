@@ -12,10 +12,13 @@
 // there into natural order, idx = i + N j + N^2 k, from the box corners; no
 // one-component DMDA, natural-ordering vector or PETSc ordering is needed.
 //
-// Convention (as before): forward() returns the unnormalised half spectrum
-//   W(k) = sum_x e^{-i k.x} W(x),  idx = (kz N + ky) (N/2 + 1) + kx,
-// so callers divide by N^3 (and by N^6 for powers). The inverse is the
-// unnormalised c2r transform.
+// Convention (as before): forward() returns the unnormalised spectrum
+//   W(k) = sum_x e^{-i k.x} W(x)
+// over this rank's box of modes (SpecBox.h), so callers divide by N^3 (and by
+// N^6 for powers). Here rank 0 holds the whole half spectrum,
+// idx = (kz N + ky) (N/2 + 1) + kx, and the other ranks an empty box; code
+// that reads spectra loops over box() and sums its bins over the ranks. The
+// inverse is the unnormalised c2r transform.
 //
 // Where the data live is decided here: if the domain has Kokkos vectors the
 // block and the gathered volume are in Kokkos memory (rank 0's GPU in the
@@ -23,9 +26,10 @@
 // host with FFTW. Spectrum says which.
 //
 // Collective calls (all ranks): forward(), inverse_to_scratch(),
-// gather_to(). Rank-0 calls: forward(const double *), keep(), inverse(),
-// work(). nmodes() is 0 on the other ranks.
+// gather_to(). keep(), work() and alloc() act on this rank's box (empty off
+// rank 0). Rank-0 calls: forward(const double *), inverse().
 
+#include "SpecBox.h"
 #include "measurer_fft_3d.h"
 
 #include <petscdm.h>
@@ -42,8 +46,10 @@
 
 class Transform3D {
 public:
-  // A half spectrum on rank 0: exactly one of host and dev is set
+  // This rank's part of a spectrum: at most one of host and dev is set
+  // (neither for an empty box)
   struct Spectrum {
+    SpecBox box;
     const std::complex<double> *host = nullptr;
 #ifdef SFGPU_CUFFT
     const cufftDoubleComplex *dev = nullptr;
@@ -80,7 +86,13 @@ public:
   PetscInt N() const { return N_; }
   bool root() const { return rank_ == 0; }
   size_t nsites() const { return static_cast<size_t>(N_) * N_ * N_; }
-  size_t nmodes() const { return root() ? fft_->size_out() : 0; }
+  size_t nmodes() const { return box_.size(); }
+
+  // This rank's box of modes, the same for every spectrum
+  const SpecBox &box() const { return box_; }
+
+  // Whether the spectra are in device memory (on every rank)
+  bool device() const { return device_; }
 
   // This rank's block, which the caller fills
   const Block &block() const { return block_; }
@@ -89,27 +101,27 @@ public:
   // valid on rank 0 until the next transform.
   Spectrum forward();
 
-  // Transform a full volume already on rank 0's GPU (rank 0 only)
+  // Transform a full volume already on rank 0's GPU (rank 0 only); the
+  // spectrum is the whole half spectrum
 #ifdef SFGPU_CUFFT
   Spectrum forward(const double *d_volume);
 #endif
 
-  // Copy the last forward spectrum into dst (rank 0 only)
+  // Copy this rank's part of the last forward spectrum into dst
   void keep(Buffer dst) const;
 
-  // A buffer of nmodes() modes in the memory of the last forward transform,
-  // owned here and allocated on first use (rank 0 only). There is one work
-  // spectrum; it is not used by Transform3D itself.
+  // A buffer of nmodes() modes in the memory of the spectra, owned here and
+  // allocated on first use. There is one work spectrum; it is not used by
+  // Transform3D itself.
   Buffer work();
 
-  // Allocate a buffer of n spectra in the memory of the last forward
-  // transform (rank 0 only); the caller frees it with free_buffer
+  // Allocate a buffer of n spectra of nmodes() modes in the memory of the
+  // spectra; the caller frees it with free_buffer
   Buffer alloc(size_t nspectra) const;
   static void free_buffer(Buffer &b);
 
-  // Inverse c2r of the half spectrum src (overwritten on the device) into the
-  // full volume on rank 0, then scattered back into the blocks (collective;
-  // src is used on rank 0 only)
+  // Inverse c2r of the spectrum src (this rank's box; overwritten on the
+  // device) back into the blocks (collective)
   void inverse_to_scratch(Buffer src);
 
   // Inverse c2r of src (device, overwritten) into a full volume on rank 0's
@@ -145,6 +157,7 @@ private:
   PetscMPIInt size_ = 1;
   bool device_ = false;              // block and volume on the GPU (cuFFT)
   Block block_;
+  SpecBox box_;                      // this rank's modes
   std::vector<PetscInt> boxes_;      // rank 0: xs, ys, zs, xm, ym, zm per rank
   double *natural_ = nullptr;        // rank 0: full volume (the block if 1 rank)
   double *staging_ = nullptr;        // rank 0: one block of another rank

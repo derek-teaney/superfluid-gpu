@@ -115,6 +115,10 @@ Transform3D::Transform3D(DM da, PetscInt N) : N_(N) {
     if (most > 0) staging_ = alloc_doubles(most);
     fft_ = std::make_unique<measurer_fft_3d>(N, N, N);
   }
+
+  // The modes each rank holds: the whole half spectrum on rank 0
+  box_ = (rank_ == 0) ? SpecBox::whole_half(static_cast<int>(N))
+                      : SpecBox::empty(static_cast<int>(N));
 }
 
 Transform3D::~Transform3D() {
@@ -250,6 +254,7 @@ Transform3D::Spectrum Transform3D::forward() {
   // Gather (collective); only rank 0 transforms
   gather_into(natural_);
   last_ = Spectrum();
+  last_.box = box_;
   if (rank_ != 0) return last_;
 
   // Transform where the volume lives
@@ -270,6 +275,7 @@ Transform3D::Spectrum Transform3D::forward(const double *d_volume) {
 
   // The volume is already on rank 0's GPU: transform only
   last_ = Spectrum();
+  last_.box = SpecBox::whole_half(static_cast<int>(N_));
   last_.dev = fft_->execute_device(d_volume);
   last_dev_ = true;
   return last_;
@@ -278,6 +284,7 @@ Transform3D::Spectrum Transform3D::forward(const double *d_volume) {
 
 void Transform3D::keep(Buffer dst) const {
   const size_t n = nmodes();
+  if (n == 0) return;
 
   // Device to device, or host to host
 #ifdef SFGPU_CUFFT
@@ -293,10 +300,11 @@ void Transform3D::keep(Buffer dst) const {
 Transform3D::Buffer Transform3D::alloc(size_t nspectra) const {
   Buffer b;
   const size_t n = nspectra * nmodes();
+  if (n == 0) return b;
 
-  // Where the last forward transform ran
+  // Where the spectra live
 #ifdef SFGPU_CUFFT
-  if (last_dev_) {
+  if (device_) {
     if (cudaMalloc(&b.dev, n * sizeof(cufftDoubleComplex)) != cudaSuccess) {
       throw std::runtime_error("Transform3D: cudaMalloc failed (memory)");
     }
@@ -317,13 +325,9 @@ void Transform3D::free_buffer(Buffer &b) {
 }
 
 Transform3D::Buffer Transform3D::work() {
-  // Allocated in the memory of the last forward transform; reallocated if
-  // that changes
+  // Allocated once in the memory of the spectra (nothing for an empty box)
   const bool have = work_.host != nullptr || work_.on_device();
-  if (!have || work_.on_device() != last_dev_) {
-    free_buffer(work_);
-    work_ = alloc(1);
-  }
+  if (!have) work_ = alloc(1);
   return work_;
 }
 

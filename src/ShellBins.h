@@ -38,12 +38,13 @@ struct ShellBins {
   long smax = 0;                   // (N/2)^2, first s without a bin
   const std::int8_t *bin_of_s = nullptr;  // host or device copy
 
-  // Bin of the half-spectrum mode with array indices (kx, ky, kz),
-  // kx in [0, N/2], ky and kz in [0, N): -1 if it belongs to no bin
+  // Bin of the mode with array indices (kx, ky, kz) in [0, N) (kx in
+  // [0, N/2] for the half spectrum): -1 if it belongs to no bin
   SHELLBINS_FUNCTION int bin(int kx, int ky, int kz) const {
+    const long mx = (kx <= half) ? kx : kx - N;
     const long my = (ky <= half) ? ky : ky - N;
     const long mz = (kz <= half) ? kz : kz - N;
-    const long s = static_cast<long>(kx) * kx + my * my + mz * mz;
+    const long s = mx * mx + my * my + mz * mz;
     return (s < smax) ? bin_of_s[s] : -1;
   }
 
