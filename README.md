@@ -34,6 +34,60 @@ source platforms/perlmutter/setupprlm.sh
 ```
 More detailed instructions are in Perlmutter.md
 
+## Distributed transforms of the measurements (cuFFTMp, optional)
+
+By default the 3D spectra gather each field to rank 0 and transform it there
+(`"fft_backend": "gather"`). On one node with several GPUs the transform can
+instead be distributed with cuFFTMp, so nothing is gathered and the memory is
+spread evenly over the GPUs:
+
+```bash
+source platforms/perlmutter/setupprlm-gpu.sh
+cmake -S . -B build-mp -DSFGPU_KOKKOS=ON -DSFGPU_CUFFTMP=ON && cmake --build build-mp -j
+platforms/perlmutter/build_nvshmem_bootstrap.sh     # once, about 2 minutes
+```
+
+Select it in the input with `"fft_backend": "cufftmp"` and run with
+
+```bash
+export NVSHMEM_BOOTSTRAP_MPI_PLUGIN=$PWD/build-mp/nvshmem-bootstrap/mpi/nvshmem_bootstrap_mpi.so
+export NVSHMEM_REMOTE_TRANSPORT=none      # one node
+export NVSHMEM_SYMMETRIC_SIZE=6G          # per GPU: 2G at N = 512, 6G at N = 864
+```
+
+- Field spectra (with `vector_spectra`), `fixed_frame_spectra`, the topological
+  charge and the coarsening run through it. The charge kick needs full volumes
+  on rank 0 and stops with a message; use `"gather"` for it.
+- The transform is complex-to-complex, so each GPU holds three full spectra of
+  its box. On 40 GB GPUs N = 864 fits with spectra (39.6 GB); N = 900 does not.
+- The two backends agree to rounding (`tests/regression/compare_backends.sh`).
+
+## Tests
+
+Inside a one-node allocation, for a build without Kokkos, a GPU build, or a
+build with `SFGPU_CUFFTMP`:
+
+```bash
+tests/run_checks.sh cpu     build-cpu OUTDIR
+tests/run_checks.sh gpu     build-gpu OUTDIR
+tests/run_checks.sh cufftmp build-mp  OUTDIR
+```
+
+It prints one PASS/FAIL line per check and exits with the number of failures:
+
+| Check | What it tests |
+|---|---|
+| `shellbins_check` | the on-the-fly radial bins against the former per-mode map |
+| `transform3d_check` | plane waves land in their bin with power 1/2, and forward + inverse returns the field; for several rank counts and DMDA layouts (also x split) |
+| `check_identities.py` | in one output: the frame sum rule `fixed_Pphi0 + 3 fixed_PphiT = 4 fields_Pphi`, and the wall transforms against the bins of the axis modes |
+| rank counts | the same input on 1, 2, 4 (8) ranks gives the same output |
+| events | three events in one run: event 0 equals a one-event run; GPU memory does not grow |
+| `reference.py` | the output against the text reference `tests/regression/reference_N0032.json` |
+
+`tests/regression/run_regression.sh` with `compare_h5.py` compares two
+executables on four inputs with every measurement on (used for each stage of
+the Measurer refactor); `compare_backends.sh` compares `gather` with `cufftmp`.
+
 ## Building on other machines
 
 See `platforms/PORTING.md` for how to set up the dependencies on a new cluster

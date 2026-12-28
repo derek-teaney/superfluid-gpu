@@ -77,6 +77,5 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 # Hand off the actual building to the src/ directory
 add_subdirectory(src)
-if(SFGPU_KOKKOS)
-    add_subdirectory(tests)
-endif()
+enable_testing()
+add_subdirectory(tests)

@@ -7,11 +7,13 @@
 // Array indices run over [0, N) along ky and kz; along kx over [0, N/2] for
 // the r2c half spectrum (half = true) or over [0, N) for a full spectrum.
 // In the half spectrum the modes with 0 < kx < N/2 stand for themselves and
-// their mirror -k, so a sum over all of k-space gives them weight 2.
+// their mirror -k, so a sum over all of k-space gives them weight 2 (N is
+// even: kx = N/2 is its own mirror).
 //
 // The gather backend: rank 0 holds the whole half spectrum, lo = 0 and
 // n = (N/2 + 1, N, N), which is the layout of measurer_fft_3d; the other
-// ranks hold an empty box. A distributed transform gives every rank a slab.
+// ranks hold an empty box. The cuFFTMp backend gives every rank the full
+// spectrum over its own DMDA box (half = false).
 //
 // SpecBox is a small value type, passed by value into host loops and device
 // kernels.

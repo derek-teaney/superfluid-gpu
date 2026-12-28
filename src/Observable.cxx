@@ -99,6 +99,11 @@ MeasureContext::MeasureContext(ModelA *m)
   if (m->data.NX != m->data.NY || m->data.NX != m->data.NZ) {
     throw std::runtime_error("Measurer: Nx, Ny and Nz must be equal");
   }
+
+  // The half-spectrum weights (SpecBox::weight) assume an even N
+  if (m->data.NX % 2 != 0) {
+    throw std::runtime_error("Measurer: N must be even");
+  }
 }
 
 Transform3D &MeasureContext::fft() {
