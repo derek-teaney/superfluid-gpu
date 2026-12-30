@@ -6,6 +6,7 @@ add_library(modelg
     SitePass.cxx
     FieldSpectra.cxx
     FixedFrameSpectra.cxx
+    TwoTimeSpectra.cxx
     ChargeKick.cxx
     TopCharge.cxx
     Coarsening.cxx

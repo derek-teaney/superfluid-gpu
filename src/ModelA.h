@@ -136,6 +136,11 @@ struct ModelAHandlerData {
   // phi, the three stored axial and the three stored vector charges, and the
   // like-index axial-vector cross term (fixed_* datasets)
   bool fixed_frame_spectra = false;
+  // Two-time correlations of the modes for the phase analysis (see
+  // TwoTimeSpectra.h, twotime_* datasets): a reference every two_time_every
+  // steps (0 = off), one row at each lag (in steps) of two_time_lags after it
+  int two_time_every = 0;
+  std::vector<int> two_time_lags;
   // Backend of the 3D transforms of the measurements: "gather" (the blocks
   // to rank 0, one transform there) or "cufftmp" (distributed over the GPUs,
   // needs a build with SFGPU_CUFFTMP)
@@ -205,6 +210,8 @@ struct ModelAHandlerData {
     vector_spectra = params.value("vector_spectra", vector_spectra);
     fixed_frame_spectra =
         params.value("fixed_frame_spectra", fixed_frame_spectra);
+    two_time_every = params.value("two_time_every", two_time_every);
+    two_time_lags = params.value("two_time_lags", two_time_lags);
     fft_backend = params.value("fft_backend", fft_backend);
     if (fft_backend != "gather" && fft_backend != "cufftmp") {
       throw std::runtime_error("fft_backend must be \"gather\" or "
@@ -275,6 +282,10 @@ struct ModelAHandlerData {
                 (vector_spectra ? "true" : "false"));
     PetscPrintf(PETSC_COMM_WORLD, "fixed_frame_spectra = %s\n",
                 (fixed_frame_spectra ? "true" : "false"));
+    if (two_time_every > 0) {
+      PetscPrintf(PETSC_COMM_WORLD, "two_time_every = %d, %d lags\n",
+                  two_time_every, static_cast<int>(two_time_lags.size()));
+    }
     PetscPrintf(PETSC_COMM_WORLD, "fft_backend = %s\n", fft_backend.c_str());
     PetscPrintf(PETSC_COMM_WORLD, "writeFrequency = %d\n", writeFrequency);
     PetscPrintf(PETSC_COMM_WORLD, "compute_energy = %s\n",

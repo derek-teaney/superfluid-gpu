@@ -24,6 +24,7 @@
 #include "FixedFrameSpectra.h"
 #include "SitePass.h"
 #include "TopCharge.h"
+#include "TwoTimeSpectra.h"
 #include "measurer.h"
 
 #ifdef SFGPU_CUFFT
@@ -155,6 +156,12 @@ void run_event(const int &ievent, ModelA *const model, Stepper *const step,
   if (ahandler.fixed_frame_spectra) {
     measurer.add(std::make_unique<FixedFrameSpectra>(),
                  ahandler.saveFrequencyFields);
+  }
+  if (ahandler.two_time_every > 0) {
+    // Called at every step: it keeps a reference and writes at its lags
+    measurer.add(std::make_unique<TwoTimeSpectra>(ahandler.two_time_every,
+                                                  ahandler.two_time_lags),
+                 1);
   }
   Coarsening coarsening;
   coarsening.setup(measurer.context(), out);
